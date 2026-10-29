@@ -29,6 +29,7 @@ extra["netty.version"] = "4.1.138.Final"
 // shedlock 7.x 부터는 Spring Framework 7(Boot 4) 대상이라 6.x 최신판 사용 (Spring 6.2.x 호환).
 val shedlockVersion = "6.10.0"
 val opentelemetryVersion = "1.48.0"
+extra["opentelemetry.version"] = opentelemetryVersion
 
 dependencies {
     constraints {
