@@ -31,11 +31,11 @@
 - JDK 21 `C:/Users/kgh_4/.tools/jdk-21.0.11+10`, Gradle 8.12 `C:/Users/kgh_4/.tools/gradle-8.12`.
 - JDK 21 + Gradle 8.12 `--no-daemon test`: 수정 후 성공. Docker 기반 `integrationTest`는 미실행(로컬에 Docker 실행 파일/daemon 없음); cancel→confirm 신규 단언은 테스트 소스에 추가했으나 실행되지 않았다.
 - `.github/workflows/test.yml`에 항상 Gradle XML/HTML report를 업로드하도록 추가해 CI 통합 실패 자료를 보존한다.
-- 외부 발송, 배포, 원격 호출, commit/push는 하지 않았다.
+- 이 구현 단계의 코드는 로컬 커밋 `b23bafd`에 반영했다. 사용자 지시에 따라 이후 push하지 않았다.
 
 ## CI 40835739656 후속 조사
 
 - CI integration report에서 NATS 전달 테스트 다섯 건과 DLQ 테스트가 모두 실패했다. 테스트 로그에는 NATS 콜백마다 `NoClassDefFoundError: io/opentelemetry/context/propagation/internal/ExtendedTextMapGetter`가 기록되어 있었다. Spring Boot BOM이 OpenTelemetry API 1.48.0과 context/SDK 1.43.0을 혼합해 consumer callback이 이벤트 처리 전에 종료한 것이 원인이다.
 - `opentelemetry.version=1.48.0`을 dependency management에 지정해 OpenTelemetry 모듈 버전을 맞췄다. dependencyInsight에서 context와 SDK modules가 모두 1.48.0으로 선택되는 것을 확인했다.
 - 같은 CI에서 발견된 null reminder channel 처리 NPE도 validation에서 null을 먼저 거부하도록 수정했다.
-- 수정 후 `gradle --no-daemon test spotlessCheck` 성공. Docker가 설치되어 있지 않아 Testcontainers integrationTest는 로컬에서 실행하지 못했다. CI 재실행 결과는 아직 미확인이다.
+- CI `40835739656`은 이 수정 전 커밋에서 실패했다. 수정 후 `gradle --no-daemon test spotlessCheck`는 성공했지만 Docker가 없어 Testcontainers integrationTest는 로컬에서 재실행하지 못했고, 수정 후 CI 결과도 아직 확인되지 않았다.
