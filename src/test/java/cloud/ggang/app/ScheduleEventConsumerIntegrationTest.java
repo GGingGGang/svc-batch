@@ -168,6 +168,37 @@ class ScheduleEventConsumerIntegrationTest {
     }
 
     @Test
+    void icsCreatedAndUpdatedEventsReconcileWithoutMislabelingCreationStats() throws Exception {
+        UUID scheduleId = UUID.randomUUID();
+        UUID userId = UUID.randomUUID();
+        Instant occurredAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+        Instant startAt = occurredAt.plus(Duration.ofDays(2));
+        List<Map<String, Object>> reminders = List.of(Map.of("minutes_before", 30, "channel", "push"));
+        String statDate = java.time.LocalDate.now(java.time.ZoneOffset.UTC).toString();
+        await().atMost(Duration.ofSeconds(20)).until(natsStreamBootstrap::isStarted);
+
+        send(NatsSubjects.SCHEDULE_CREATED, upsertJson(
+                scheduleId, userId, "ICS import", startAt, "ics", reminders, occurredAt, "confirmed", 1L));
+        awaitReminderCount(scheduleId, 1);
+
+        send(NatsSubjects.SCHEDULE_UPDATED, upsertJson(
+                scheduleId, userId, "ICS import updated", startAt, "ics", reminders,
+                occurredAt.plusMillis(1), "confirmed", 2L));
+        await()
+                .atMost(Duration.ofSeconds(20))
+                .untilAsserted(() -> assertThat(jdbcTemplate.queryForObject(
+                        "SELECT title FROM reminder_dispatch WHERE schedule_id = ?",
+                        String.class, toBytes(scheduleId))).isEqualTo("ICS import updated"));
+
+        Map<String, Object> stats = jdbcTemplate.queryForMap(
+                "SELECT schedules_created, schedules_created_ai, schedules_created_manual "
+                        + "FROM daily_schedule_stats WHERE stat_date = ?", statDate);
+        assertThat(stats).containsEntry("schedules_created", 1)
+                .containsEntry("schedules_created_ai", 0)
+                .containsEntry("schedules_created_manual", 0);
+    }
+
+    @Test
     void queuedEventIsConsumedAfterWorkerRestarts() throws Exception {
         UUID scheduleId = UUID.randomUUID();
         UUID userId = UUID.randomUUID();

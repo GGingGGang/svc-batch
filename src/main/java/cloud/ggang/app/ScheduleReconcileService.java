@@ -25,7 +25,7 @@ public class ScheduleReconcileService {
 
     @Transactional
     public void upsert(ScheduleEventPayload payload, boolean createdEvent) {
-        if (!"manual".equals(payload.source()) && !"ai".equals(payload.source()))
+        if (payload.source() == null || !List.of("manual", "ai", "ics").contains(payload.source()))
             throw new IllegalArgumentException("invalid schedule source");
         if (payload.status() != null && !List.of("confirmed", "tentative", "cancelled").contains(payload.status()))
             throw new IllegalArgumentException("invalid schedule status");
@@ -169,7 +169,8 @@ public class ScheduleReconcileService {
         return rows.isEmpty()?null:rows.get(0);
     }
     private void incrementCreatedStats(Instant at,String source) {
-        int ai="ai".equals(source)?1:0,manual=ai==1?0:1;
+        int ai = "ai".equals(source) ? 1 : 0;
+        int manual = "manual".equals(source) ? 1 : 0;
         jdbc.update("INSERT INTO daily_schedule_stats(stat_date,schedules_created,schedules_created_ai,schedules_created_manual) "
                         + "VALUES(?,1,?,?) AS new ON DUPLICATE KEY UPDATE schedules_created=daily_schedule_stats.schedules_created+1, "
                         + "schedules_created_ai=daily_schedule_stats.schedules_created_ai+new.schedules_created_ai, "

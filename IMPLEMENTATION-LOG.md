@@ -39,3 +39,9 @@
 - `opentelemetry.version=1.48.0`을 dependency management에 지정해 OpenTelemetry 모듈 버전을 맞췄다. dependencyInsight에서 context와 SDK modules가 모두 1.48.0으로 선택되는 것을 확인했다.
 - 같은 CI에서 발견된 null reminder channel 처리 NPE도 validation에서 null을 먼저 거부하도록 수정했다.
 - CI `40835739656`은 이 수정 전 커밋에서 실패했다. 수정 후 `gradle --no-daemon test spotlessCheck`는 성공했지만 Docker가 없어 Testcontainers integrationTest는 로컬에서 재실행하지 못했고, 수정 후 CI 결과도 아직 확인되지 않았다.
+
+## ICS 일정 이벤트 처리
+
+- Core ICS import publishes `source="ics"`. Reconcile validation now accepts `manual`, `ai`, and `ics`, so ICS created/updated events follow the same projection and reminder path.
+- An ICS creation increments aggregate `schedules_created`; it does not increment either `schedules_created_ai` or `schedules_created_manual`. Added integration coverage that publishes ICS created then updated NATS events and checks projection title plus all three counters.
+- JDK 21/Gradle 8.12 `test spotlessCheck` passed. Docker is unavailable locally, so the Testcontainers integration test was compiled but not executed. No push.
