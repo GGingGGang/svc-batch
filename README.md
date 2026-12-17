@@ -6,6 +6,10 @@ MSA 의 비동기 백본 — 일정 이벤트 consume / 리마인더 판정 / �
 Java 21 / Spring Boot / Gradle. k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) 레포의 `manifests/batch/` 소유 (본 레포는 코드 + Dockerfile + Jenkinsfile).
 NATS consumer(reconcile + stats 증분) + 리마인더 스캔 잡(ShedLock, dry run) + tombstone purge 잡(ShedLock) + OTel 최소까지 구현 완료 — testcontainers(공식 nats 이미지 / MySQL / Redis)로 중복·역순·삭제·스캔 락·purge 락 시나리오 검증.
 
+## Planned 2026.12.18.2
+
+일시적 DB 장애 중 일정 메시지를 30초 뒤 다시 처리합니다. 발송 중 취소·삭제와 늦은 결과가 겹치면 같은 발송의 건너뜀 통계는 한 번만 증가합니다.
+
 ## Planned 2026.12.18.1
 
 - notify가 계정·일정별 최근 알림을 최신순으로 이어서 조회할 수 있다. 같은 시각의 항목은 발송 ID로 구분한다. 이전 요청 형식도 지원한다.
@@ -110,7 +114,8 @@ GET /internal/users/25f9b7d0-f0ee-48f3-a839-a33547630e31/reminders/telegram-time
 - subject: `app.schedules.created.v1` / `app.schedules.updated.v1`(단일 upsert 핸들러) / `app.schedules.deleted.v1`.
 - 연결: `NATS_URL` 이 닿지 않아도 앱은 정상 기동(`Nats.connectAsynchronously` 로 접속을 백그라운드 스레드에 위임) — 연결 성공(CONNECTED/RECONNECTED) 시점에 stream/durable consumer 를 기동.
 - reconcile 알고리즘(중복/역순 방어, tombstone terminal, stats 증분)은 `PLAN.md` §4 참조.
-- 실패 처리: 역직렬화 실패는 즉시, 그 외 처리 실패는 3회 재시도 후 `app.schedules.dlq.<event>`(stream `APP_SCHEDULES_DLQ`, batch 소유)로 원본 그대로 전달
+- 일시적인 DB 연결·트랜잭션 시작·잠금 장애에는 ACK 없이 30초 지연 NAK를 요청한다. `batch-reminders`는 `MaxDeliver=-1`로 스트림에 원본이 남아 있는 동안 재전달 횟수를 제한하지 않는다. `schedule_events_db_retries_total`로 재시도를 집계한다.
+- 역직렬화 실패는 즉시, 나머지 처리 실패는 총 3회 시도 후 `app.schedules.dlq.<event>`(stream `APP_SCHEDULES_DLQ`, batch 소유)로 원본 그대로 전달
   (header `x-original-subject` / `x-failure-reason` / `x-failure-ts`) 하고 서버 확인 후 ack. DLQ 발행 실패 시 원본을 ack하지 않아 30초 뒤 재전달받는다. 헤더 값은 개행/제어문자를 제거한다.
 - 실제 알림 발송은 비활성이다. 실클러스터의 core→NATS→batch 연결은 별도 확인이 필요하다.
 
@@ -125,6 +130,8 @@ core의 `channel=telegram` 스냅샷은 같은 채널로 예정 목록에 표시
 실제 발송에는 notify의 별도 설정과 사용자 동의가 필요하다.
 
 ## 리마인더 스캔 잡
+
+발송 중 취소·삭제와 발송 결과가 겹쳐도 `reminders_skipped`는 같은 발송을 최초로 `skipped`로 전환한 트랜잭션에서만 증가한다. 뒤늦은 `cancelled`·`skipped` 결과는 시도 이력에 기록한다.
 
 - `ReminderScanJob` — `@Scheduled`(기본 60초 주기, `REMINDER_SCAN_INTERVAL_MS`) + ShedLock(`@SchedulerLock("batch:lock:reminder-scan")`, Redis DB2, `SchedulingConfig`) 로 replica 간 중복 실행을 막는다.
 - 1 트랜잭션에서 `SELECT ... WHERE status='pending' AND remind_at <= UTC_TIMESTAMP(3) ORDER BY remind_at LIMIT 100 FOR UPDATE SKIP LOCKED` 로 최대 100건을 잠근다.

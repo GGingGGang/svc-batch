@@ -34,11 +34,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.LinkedMultiValueMap;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.GenericContainer;
@@ -128,6 +131,55 @@ class ScheduleEventConsumerIntegrationTest {
     @Autowired private ReminderHistoryController history;
     @Autowired private ReminderScanJob scan;
     @Autowired private ReminderValidityController validity;
+    @Autowired private ReminderResultConsumer results;
+
+    @Test
+    void durableScheduleConsumerDoesNotExhaustRedeliveriesDuringOutage() throws Exception {
+        await().atMost(Duration.ofSeconds(20)).until(natsStreamBootstrap::isStarted);
+        var config = testConnection.jetStreamManagement()
+                .getConsumerInfo(NatsSubjects.STREAM_SCHEDULES, NatsSubjects.CONSUMER_NAME)
+                .getConsumerConfiguration();
+        assertThat(config.getMaxDeliver()).isEqualTo(-1);
+        assertThat(config.getAckPolicy()).isEqualTo(AckPolicy.Explicit);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"cancelled,false,false", "skipped,true,false", "cancelled,true,true", "skipped,false,true"})
+    @Transactional
+    void dispatchSkipIsCountedOnceRegardlessOfResultOrder(String status, boolean deleted, boolean resultFirst)
+            throws Exception {
+        UUID schedule = UUID.randomUUID();
+        UUID user = UUID.randomUUID();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        String event = TelegramScheduleFixture.event(schedule, user, now.plusSeconds(3600), now);
+        reconcileService.upsert(objectMapper.readValue(event, ScheduleEventPayload.class), false);
+        byte[] id = reminderDispatchId(schedule);
+        jdbcTemplate.update("UPDATE reminder_dispatch SET next_attempt_at=UTC_TIMESTAMP(3) WHERE id=?", id);
+        scan.scanOnce();
+        assertThat(reminderStatus(schedule)).isEqualTo("dispatching");
+        long before = totalSkipped();
+        Message result = org.mockito.Mockito.mock(Message.class);
+        org.mockito.Mockito.when(result.getData()).thenReturn(objectMapper.writeValueAsBytes(
+                new ReminderDeliveryResult(UuidBytes.fromBytes(id).toString(), 1, status, "stale_dispatch", null, now)));
+        if (resultFirst) results.onMessage(result);
+        if (deleted) {
+            reconcileService.delete(new ScheduleDeletedPayload(schedule.toString(), user.toString(), 3L, now));
+        } else {
+            String cancelled = event.replace("confirmed", "cancelled").replace("\"revision\":2", "\"revision\":3");
+            reconcileService.upsert(objectMapper.readValue(cancelled, ScheduleEventPayload.class), false);
+        }
+        if (!resultFirst) results.onMessage(result);
+        results.onMessage(result);
+        org.mockito.Mockito.verify(result, org.mockito.Mockito.times(2)).ack();
+        assertThat(reminderStatus(schedule)).isEqualTo("skipped");
+        assertThat(jdbcTemplate.queryForObject("SELECT status FROM reminder_attempt "
+                + "WHERE dispatch_id=? AND attempt=1 AND result_at IS NOT NULL", String.class, id)).isEqualTo(status);
+        assertThat(totalSkipped()).isEqualTo(before + 1);
+    }
+
+    private long totalSkipped() {
+        return jdbcTemplate.queryForObject("SELECT COALESCE(SUM(reminders_skipped),0) FROM daily_schedule_stats", Long.class);
+    }
 
     @Test
     void telegramSnapshotFlowsThroughUpcomingQueuedAttemptAndValidity() throws Exception {

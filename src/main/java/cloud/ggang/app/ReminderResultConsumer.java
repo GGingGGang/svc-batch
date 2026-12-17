@@ -59,14 +59,11 @@ public class ReminderResultConsumer implements MessageHandler {
                 || ("retryable_failure".equals(result.status()) && result.attempt() == 3))
             increment(today, "reminders_failed");
         if ("unknown".equals(result.status())) increment(today, "reminders_unknown");
-        if ("cancelled".equals(result.status()) || "skipped".equals(result.status()))
-            increment(today, "reminders_skipped");
         List<CurrentRow> rows = jdbc.query("SELECT status,attempt_count,remind_at FROM reminder_dispatch "
                         + "WHERE id=? FOR UPDATE", (rs, row) -> new CurrentRow(rs.getString("status"),
                                 rs.getInt("attempt_count"), rs.getTimestamp("remind_at").toInstant()), dispatchId);
         if (rows.isEmpty() || !"dispatching".equals(rows.get(0).status())
                 || rows.get(0).attemptCount() != result.attempt()) return;
-        CurrentRow row = rows.get(0);
         switch (result.status()) {
             case "accepted" -> {
                 jdbc.update("UPDATE reminder_dispatch SET status='sent',sent_at=UTC_TIMESTAMP(3) WHERE id=?", dispatchId);
@@ -89,7 +86,9 @@ public class ReminderResultConsumer implements MessageHandler {
                 jdbc.update("UPDATE reminder_dispatch SET status='unknown' WHERE id=?", dispatchId);
             }
             case "cancelled", "skipped" -> {
+                // Reconciliation also skips dispatches. Only the transaction that owns the transition counts it.
                 jdbc.update("UPDATE reminder_dispatch SET status='skipped' WHERE id=?", dispatchId);
+                increment(today, "reminders_skipped");
             }
             default -> throw new IllegalStateException("unsupported result");
         }
