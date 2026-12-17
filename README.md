@@ -6,6 +6,12 @@ MSA 의 비동기 백본 — 일정 이벤트 consume / 리마인더 판정 / �
 Java 21 / Spring Boot / Gradle. k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) 레포의 `manifests/batch/` 소유 (본 레포는 코드 + Dockerfile + Jenkinsfile).
 NATS consumer(reconcile + stats 증분) + 리마인더 스캔 잡(ShedLock, dry run) + tombstone purge 잡(ShedLock) + OTel 최소까지 구현 완료 — testcontainers(공식 nats 이미지 / MySQL / Redis)로 중복·역순·삭제·스캔 락·purge 락 시나리오 검증.
 
+## Planned 2026.12.18.1
+
+- notify가 계정·일정별 최근 알림을 최신순으로 이어서 조회할 수 있다. 같은 시각의 항목은 발송 ID로 구분한다. 이전 요청 형식도 지원한다.
+- Java 21에서 Spring Boot 4.0.11, Spring Framework 7.0.12, Jackson 3으로 갱신했다. 실행 이미지는 [Microsoft OpenJDK 21 distroless](https://learn.microsoft.com/en-us/java/openjdk/containers)이고 UID·GID는 65532다. 갱신 시 ARM64가 포함된 이미지 인덱스 다이제스트와 Trivy 검사 결과를 함께 확인한다.
+- Docker 빌드와 GitHub Actions는 Gradle 8.14.9를 사용한다. 기존 Jenkins의 Gradle 8.12에서는 같은 의존성 버전으로 `test`를 실행할 수 있다. `bootJar` 빌드에는 8.14 이상이 필요하다.
+
 ## 내부 리마인더 조회
 
 notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`를 호출한다.
@@ -158,6 +164,7 @@ JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=75.0 # 컨테이너 힙 비율 (deploymen
 APP_VERSION=<GIT_SHA>                       # Dockerfile 이 주입 (기본 dev)
 
 DB_HOST=              # required
+DB_PORT=3306          # 기본 3306
 DB_USER=              # required
 DB_PASSWORD=          # required, no default — never commit
 DB_NAME=batch         # default batch
@@ -176,6 +183,10 @@ TOMBSTONE_PURGE_INTERVAL_MS= # default 604800000(7d) — tombstone purge 잡 주
 Flyway (`src/main/resources/db/migration/`) 가 기동 시 자동으로 적용됨.
 - `V1__init.sql` — schema `batch` (`reminder_dispatch`, `schedule_event_state`, `daily_schedule_stats`).
 - `V2__batch_meta_schema.sql` — schema `batch_meta` (Spring Batch 메타 테이블, spring-batch-core 5.2.1 `schema-mysql.sql` 원본에 스키마 한정자만 추가).
+- `V3`~`V6`은 이벤트 버전, 생성 집계, 발송 내역과 계정 삭제 처리를 추가한다. `V7`은 Telegram 발송 채널을 추가한다.
+- `V8`은 `batch_meta.BATCH_JOB_INSTANCE_SEQ` 뷰를 만든다. Spring Batch 6과 5가 모두 `BATCH_JOB_SEQ`의 같은 카운터를 사용하므로 전환 중에도 번호가 분리되지 않는다. 마이그레이션 계정에는 `batch_meta` 스키마의 `CREATE VIEW`와 원본 테이블 접근 권한이 필요하다. 뷰는 호출자 권한으로 동작한다.
+
+JDBC 시각 변환과 MySQL 세션의 기본 시각을 모두 UTC로 맞춘다. 기존 행은 변경하지 않는다.
 
 실제 datasource 는 여전히 `batch` 하나 — 같은 커넥션/유저(`app_batch`, `batch`/`batch_meta` 양쪽 GRANT 보유)로 cross-schema DDL/DML 을 태운다. `spring.batch.jdbc.table-prefix=batch_meta.BATCH_` 로 런타임 JobRepository 쿼리는 `batch_meta` 를 정상적으로 찾아가지만, Boot 의 `spring.batch.jdbc.initialize-schema` 자동 초기화는 DDL 단계에서 prefix 의 스키마 한정자를 반영하지 못하고 `BATCH_*` 테이블을 `batch` 스키마에 그대로 만들어버리는 문제가 있어(testcontainers 통합 테스트로 재현 확인) `initialize-schema: never` 로 끄고 `V2__batch_meta_schema.sql` 로 대체했다.
 
@@ -201,4 +212,4 @@ gradle integrationTest  # 통합만(@Tag("integration")) — Docker 필요, test
 
 `.github/workflows/test.yml` 이 push(main)/PR 마다 `gradle test` + `gradle integrationTest` 풀 스위트를 실행한다.
 
-CI: Jenkins(`services` org folder, 유닛 게이트) → Kaniko → GHCR → deployBump → ArgoCD. 통합은 이 레포 GHA(병렬, 게이트 아님 — 상세는 `test-contract.md` §4).
+Jenkins가 유닛 테스트, 이미지 빌드와 게시, Trivy 검사, 서명 및 배포 버전 변경을 담당한다. GitHub Actions는 별도로 패키징된 JAR 실행과 통합 테스트를 검증한다.

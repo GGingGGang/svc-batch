@@ -17,13 +17,22 @@ jobs:
           java-version: '21'
 
       # 커밋된 gradle wrapper 가 없어 setup-gradle 이 Gradle 자체를 provision — 버전은
-      # Dockerfile 의 빌더 이미지(gradle:8.12-jdk21)와 맞춰 로컬/CI/이미지 빌드 간 드리프트를 막는다.
+      # Dockerfile 의 빌더 이미지(gradle:8.14.9-jdk21)와 맞춰 로컬/CI/이미지 빌드 간 드리프트를 막는다.
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.12'
+          gradle-version: '8.14.9'
 
       # 유닛 + 통합 풀 스위트 — test-contract.md §4. Docker 는 ubuntu-latest 러너 기본 제공.
-      - run: gradle test
+      - run: gradle test bootJar
+      - name: Verify the packaged JAR in the non-root Java runtime
+        run: |
+          set -o pipefail
+          runtime="$(awk '/^FROM / {ref=$2} END {print ref}' Dockerfile)"
+          uid_gid="$(awk '/^USER / {print $2}' Dockerfile)"
+          test "$uid_gid" = "65532:65532"
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,nodev \
+            --user "$uid_gid" --volume "$PWD/build/libs/svc-batch.jar:/app.jar:ro" \
+            "$runtime" -Djarmode=tools -jar /app.jar list-layers | grep -Fx application
       - run: gradle integrationTest
       - name: Upload Gradle reports
         if: always()
