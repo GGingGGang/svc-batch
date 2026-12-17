@@ -9,6 +9,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Logger;
@@ -19,14 +20,80 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.nats.client.Message;
 import io.nats.client.impl.Headers;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.CannotAcquireLockException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 class ScheduleEventConsumerTest {
+
+    static Stream<RuntimeException> databaseOutages() {
+        return Stream.of(new CannotAcquireLockException("deadlock"),
+                new CannotGetJdbcConnectionException("unavailable"),
+                new CannotCreateTransactionException("pool timeout", new SQLTransientConnectionException()),
+                new IllegalStateException(new SQLException("connection lost", "08S01")));
+    }
+
+    @ParameterizedTest
+    @MethodSource("databaseOutages")
+    void databaseOutageDelaysRedeliveryAndAcksOnlyAfterRecovery(RuntimeException failure) {
+        Message message = mock(Message.class);
+        when(message.getSubject()).thenReturn(NatsSubjects.SCHEDULE_CREATED);
+        when(message.getData()).thenReturn("{}".getBytes(StandardCharsets.UTF_8));
+        var reconcile = mock(ScheduleReconcileService.class);
+        doThrow(failure).doNothing().when(reconcile).upsert(any(), eq(true));
+        var dlq = mock(DlqPublisher.class);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var consumer = new ScheduleEventConsumer(JsonMapper.builder().build(), reconcile, dlq, meters);
+            consumer.onMessage(message);
+            verify(reconcile).upsert(any(), eq(true));
+            verify(message).nakWithDelay(Duration.ofSeconds(30));
+            verify(message, never()).ack();
+            consumer.onMessage(message);
+            verify(reconcile, times(2)).upsert(any(), eq(true));
+            verify(message).ack();
+            verifyNoInteractions(dlq);
+            assertThat(meters.get("schedule_events_db_retries_total").counter().count()).isEqualTo(1);
+            assertThat(meters.find("schedule_events_dlq_total").counter()).isNull();
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void permanentDataErrorStillUsesConfirmedDlqAndAck() {
+        Message message = mock(Message.class);
+        when(message.getSubject()).thenReturn(NatsSubjects.SCHEDULE_DELETED);
+        when(message.getData()).thenReturn("{}".getBytes(StandardCharsets.UTF_8));
+        var reconcile = mock(ScheduleReconcileService.class);
+        doThrow(new DataIntegrityViolationException("invalid data")).when(reconcile).delete(any());
+        var dlq = mock(DlqPublisher.class);
+        when(dlq.publish(any(), any(), any())).thenReturn(true);
+        var meters = new SimpleMeterRegistry();
+        try {
+            new ScheduleEventConsumer(JsonMapper.builder().build(), reconcile, dlq, meters).onMessage(message);
+            verify(reconcile, times(3)).delete(any());
+            var order = org.mockito.Mockito.inOrder(dlq, message);
+            order.verify(dlq).publish(eq(message), any(), any());
+            order.verify(message).ack();
+            verify(message, never()).nakWithDelay(any(Duration.class));
+            assertThat(meters.get("schedule_events_dlq_total").counter().count()).isEqualTo(1);
+        } finally {
+            meters.close();
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"", "\"all_day\":null,"})

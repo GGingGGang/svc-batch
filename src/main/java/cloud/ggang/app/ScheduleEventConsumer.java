@@ -13,6 +13,10 @@ import io.opentelemetry.context.propagation.TextMapGetter;
 import org.springframework.beans.factory.annotation.Autowired;
 import io.nats.client.Message;
 import io.nats.client.MessageHandler;
+import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
@@ -21,15 +25,20 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.RecoverableDataAccessException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.CannotCreateTransactionException;
 
 // durable consumer batch-reminders (NatsStreamBootstrap), AckPolicy.Explicit —
 // DB 트랜잭션 커밋 후에만 msg.ack() 호출.
-// 역직렬화 실패는 재시도 없이 즉시 dlq, 그 외 처리 실패는 3회 재시도 후 dlq — 각 경우 발행 후 ack.
+// DB 일시 장애는 지연 재전달, 역직렬화 실패는 즉시 DLQ, 나머지 처리 실패는 3회 시도 후 DLQ.
 @Component
 public class ScheduleEventConsumer implements MessageHandler {
 
     private static final int MAX_ATTEMPTS = 3;
+    private static final Duration DB_RETRY_DELAY = Duration.ofSeconds(30);
     private static final Pattern TRACEPARENT = Pattern.compile("(?i)^[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$");
     private static final Logger log = LoggerFactory.getLogger(ScheduleEventConsumer.class);
 
@@ -129,16 +138,38 @@ public class ScheduleEventConsumer implements MessageHandler {
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             try {
                 handler.accept(payload, msg.getSubject());
-                msg.ack();
-                return;
             } catch (Exception ex) {
+                if (isRetryableDatabaseFailure(ex)) {
+                    Span.current().setStatus(StatusCode.ERROR);
+                    meterRegistry.counter("schedule_events_db_retries_total", "subject", msg.getSubject()).increment();
+                    log.warn("database retry scheduled error_id={} subject={} error={}",
+                            errorId, msg.getSubject(), ex.getClass().getSimpleName());
+                    msg.nakWithDelay(DB_RETRY_DELAY);
+                    return;
+                }
                 lastFailure = ex;
                 log.warn("process failed error_id={} attempt={} subject={} error={}",
                         errorId, attempt, msg.getSubject(), ex.getClass().getSimpleName());
+                continue;
             }
+            // ACK failures after commit must not turn a successfully applied event into a DLQ record.
+            msg.ack();
+            return;
         }
         sendToDlq(msg, "processing failed after " + MAX_ATTEMPTS
                 + " attempts: " + lastFailure.getClass().getSimpleName(), errorId);
+    }
+
+    private static boolean isRetryableDatabaseFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof TransientDataAccessException || cause instanceof RecoverableDataAccessException
+                    || cause instanceof DataAccessResourceFailureException || cause instanceof CannotCreateTransactionException
+                    || cause instanceof SQLTransientException || cause instanceof SQLRecoverableException
+                    || (cause instanceof SQLException sql && sql.getSQLState() != null && sql.getSQLState().startsWith("08"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void sendToDlq(Message msg, String reason, String errorId) {

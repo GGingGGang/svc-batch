@@ -59,6 +59,8 @@ public class NatsStreamBootstrap {
                     ConsumerConfiguration.builder()
                             .durable(NatsSubjects.CONSUMER_NAME)
                             .ackPolicy(AckPolicy.Explicit)
+                            // Transient database outages must not exhaust a delivery budget.
+                            .maxDeliver(-1)
                             .ackWait(Duration.ofSeconds(30))
                             .build();
             ConsumerContext consumerContext = scheduleStream.createOrUpdateConsumer(consumerConfig);
