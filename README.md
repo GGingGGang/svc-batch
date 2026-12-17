@@ -6,6 +6,18 @@ MSA 의 비동기 백본 — 일정 이벤트 consume / 리마인더 판정 / �
 Java 21 / Spring Boot / Gradle. k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) 레포의 `manifests/batch/` 소유 (본 레포는 코드 + Dockerfile + Jenkinsfile).
 NATS consumer(reconcile + stats 증분) + 리마인더 스캔 잡(ShedLock, dry run) + tombstone purge 잡(ShedLock) + OTel 최소까지 구현 완료 — testcontainers(공식 nats 이미지 / MySQL / Redis)로 중복·역순·삭제·스캔 락·purge 락 시나리오 검증.
 
+## 내부 리마인더 이력 조회
+
+notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`를 호출한다.
+`from`과 `to`는 양 끝을 포함하는 필수 시각이며 최대 간격은 30일이다. `limit`은 1~100이며 기본값은 100이다.
+해당 사용자의 이력을 예정 시각과 발송 ID 내림차순으로 조회한다.
+
+- `schedule_id` 생략 시 기존 `{"reminders":[...]}` 응답을 유지한다.
+- `schedule_id`를 지정하면 사용자와 일정이 모두 일치하는 행에만 정렬과 개수 제한을 적용한다.
+  결과가 비어도 최상위에 소문자 `schedule_id`를 함께 반환한다. 타인 일정과 없는 일정 모두 빈 배열이다.
+- 사용자와 일정 ID는 하이픈 포함 UUID이며 대소문자를 구분하지 않는다. 비어 있거나 중복된 일정 ID, 축약 UUID는 400이다.
+  서비스 인증 실패는 401, 서버 토큰 미설정은 503이다.
+
 ## NATS Consumer
 
 `spring-kafka` 급 Spring 통합이 없어 `io.nats:jnats` 를 직접 사용(consumer 루프·재시도·DLQ 라우팅 자작) — 인프라 결정은 `Private-docs/decision/2026-07-10.md`.

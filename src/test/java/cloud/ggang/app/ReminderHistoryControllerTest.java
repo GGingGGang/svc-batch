@@ -1,61 +1,107 @@
 package cloud.ggang.app;
 
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.util.ReflectionTestUtils;
-import org.springframework.web.server.ResponseStatusException;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 class ReminderHistoryControllerTest {
 
     private static final String TOKEN = "01234567890123456789012345678901";
-    private static final String USER_ID = "25f9b7d0-f0ee-48f3-a839-a33547630e31";
+    private static final String USER = "25f9b7d0-f0ee-48f3-a839-a33547630e31";
+    private static final String SCHEDULE = "A12ABCD0-F0EE-48F3-A839-A33547630E31";
+    private static final Instant FROM = Instant.parse("2026-05-01T00:00:00Z");
+    private static final Instant TO = FROM.plus(Duration.ofDays(30));
+
+    private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
+    private final ReminderHistoryController controller = new ReminderHistoryController(jdbc);
+    private MockMvc mvc;
+
+    @BeforeEach
+    void setup() {
+        ReflectionTestUtils.setField(controller, "internalToken", TOKEN);
+        mvc = MockMvcBuilders.standaloneSetup(controller).build();
+    }
+
+    private MockHttpServletRequestBuilder request(Instant from, Instant to) {
+        return get("/internal/users/{user}/reminders", USER)
+                .param("from", from.toString()).param("to", to.toString());
+    }
+
+    private MockHttpServletRequestBuilder authorized() {
+        return request(FROM, TO).header("Authorization", "Bearer " + TOKEN);
+    }
 
     @Test
-    void enforcesInternalAuthAndMaximumWindowBeforeQuerying() {
-        JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        ReminderHistoryController controller = controller(jdbc);
+    void authenticatesBeforeValidatingScheduleAndFailsClosed() throws Exception {
+        mvc.perform(request(FROM, TO).param("schedule_id", "")).andExpect(status().isUnauthorized());
+        mvc.perform(request(FROM, TO).header("Authorization", "Bearer wrong").param("schedule_id", SCHEDULE))
+                .andExpect(status().isUnauthorized());
+        ReflectionTestUtils.setField(controller, "internalToken", "");
+        mvc.perform(authorized().param("schedule_id", SCHEDULE)).andExpect(status().isServiceUnavailable());
+        verifyNoInteractions(jdbc);
+    }
 
-        assertThatThrownBy(() -> controller.history(USER_ID, Instant.EPOCH, Instant.EPOCH.plusSeconds(31L * 86400),
-                100, "Bearer " + TOKEN))
-                .isInstanceOf(ResponseStatusException.class);
-        assertThatThrownBy(() -> controller.history(USER_ID, Instant.EPOCH, Instant.EPOCH, 100, "Bearer wrong"))
-                .isInstanceOf(ResponseStatusException.class);
+    @ParameterizedTest
+    @ValueSource(strings = {"", " ", "not-a-uuid", "1-2-3-4-5", " " + SCHEDULE, SCHEDULE + "," + SCHEDULE})
+    void rejectsMalformedSchedule(String value) throws Exception {
+        mvc.perform(authorized().param("schedule_id", value)).andExpect(status().isBadRequest());
         verifyNoInteractions(jdbc);
     }
 
     @Test
-    void limitsAndScopesHistoryQueryToRequestedUserAndWindow() {
-        JdbcTemplate jdbc = mock(JdbcTemplate.class);
-        ReminderHistoryController controller = controller(jdbc);
-        Instant from = Instant.parse("2026-05-01T00:00:00Z");
-        Instant to = from.plusSeconds(30L * 86400);
-        when(jdbc.query(anyString(), any(RowMapper.class), any(Object[].class))).thenReturn(List.of());
-
-        ReminderHistoryController.ReminderHistoryResponse response = controller.history(
-                USER_ID, from, to, 100, "Bearer " + TOKEN);
-
-        assertThat(response.reminders()).isEmpty();
-        verify(jdbc).query(org.mockito.ArgumentMatchers.contains("WHERE d.user_id=? AND d.remind_at>=?"),
-                any(RowMapper.class), eq(UuidBytes.toBytes(java.util.UUID.fromString(USER_ID))),
-                eq(java.sql.Timestamp.from(from)), eq(java.sql.Timestamp.from(to)), eq(100));
+    void rejectsDuplicatesAndInvalidBounds() throws Exception {
+        mvc.perform(authorized().param("schedule_id", SCHEDULE, SCHEDULE)).andExpect(status().isBadRequest());
+        for (String limit : new String[]{"0", "101"}) {
+            mvc.perform(authorized().param("schedule_id", SCHEDULE).param("limit", limit))
+                    .andExpect(status().isBadRequest());
+        }
+        for (Instant end : new Instant[]{FROM.minusSeconds(1), TO.plusSeconds(1)}) {
+            mvc.perform(request(FROM, end).header("Authorization", "Bearer " + TOKEN).param("schedule_id", SCHEDULE))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(jdbc);
     }
 
-    private ReminderHistoryController controller(JdbcTemplate jdbc) {
-        ReminderHistoryController controller = new ReminderHistoryController(jdbc);
-        ReflectionTestUtils.setField(controller, "internalToken", TOKEN);
-        return controller;
+    @Test
+    void omittedSchedulePreservesWindowOrderAndDefaultLimit() throws Exception {
+        mvc.perform(authorized()).andExpect(status().isOk()).andExpect(content().json("{\"reminders\":[]}", JsonCompareMode.STRICT));
+        verify(jdbc).query(contains("WHERE d.user_id=? AND d.remind_at>=? AND d.remind_at<=? "
+                        + "ORDER BY d.remind_at DESC,d.id DESC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)), eq(100));
+    }
+
+    @Test
+    void bindsBothScopesBeforeOrderingAndLimiting() throws Exception {
+        mvc.perform(authorized().param("schedule_id", SCHEDULE).param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(content().json("""
+                        {"reminders":[],"schedule_id":"a12abcd0-f0ee-48f3-a839-a33547630e31"}
+                        """, JsonCompareMode.STRICT));
+        verify(jdbc).query(contains("WHERE d.user_id=? AND d.schedule_id=? AND d.remind_at>=? AND d.remind_at<=? "
+                        + "ORDER BY d.remind_at DESC,d.id DESC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(UuidBytes.toBytes(UUID.fromString(SCHEDULE))), eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)), eq(1));
     }
 }

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -20,6 +21,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.util.LinkedMultiValueMap;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -75,6 +78,38 @@ class ReminderScanJobIntegrationTest {
     void cleanState() {
         jdbcTemplate.update("DELETE FROM reminder_dispatch");
         jdbcTemplate.update("DELETE FROM daily_schedule_stats");
+    }
+
+    @Test
+    void historyFiltersBeforeLimitAndBreaksTimestampTiesByDispatchId() {
+        UUID user = UUID.randomUUID();
+        UUID schedule = UUID.randomUUID();
+        Instant from = Instant.parse("2026-05-01T00:00:00Z");
+        Instant to = from.plusSeconds(60);
+        insertHistory(1, schedule, user, from);
+        insertHistory(2, schedule, user, from);
+        insertHistory(3, schedule, UUID.randomUUID(), to);
+        insertHistory(4, UUID.randomUUID(), user, to);
+        insertHistory(5, schedule, user, to.plusSeconds(1));
+        insertHistory(6, schedule, user, from.minusSeconds(1));
+
+        ReminderHistoryController history = new ReminderHistoryController(jdbcTemplate);
+        ReflectionTestUtils.setField(history, "internalToken", "test-only");
+        var params = new LinkedMultiValueMap<String, String>();
+        params.add("schedule_id", schedule.toString());
+        assertThat(history.history(user.toString(), from, to, 1, params, "Bearer test-only").reminders())
+                .extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 2).toString());
+        assertThat(history.history(user.toString(), from, to, 100, params, "Bearer test-only").reminders())
+                .extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 2).toString(), new UUID(0, 1).toString());
+    }
+
+    private void insertHistory(int id, UUID schedule, UUID user, Instant time) {
+        jdbcTemplate.update("INSERT INTO reminder_dispatch "
+                        + "(id,schedule_id,user_id,title,minutes_before,start_at,remind_at) VALUES (?,?,?,'test',?,?,?)",
+                UuidBytes.toBytes(new UUID(0, id)), UuidBytes.toBytes(schedule), UuidBytes.toBytes(user),
+                id, Timestamp.from(time.plusSeconds(id * 60L)), Timestamp.from(time));
     }
 
     @Test

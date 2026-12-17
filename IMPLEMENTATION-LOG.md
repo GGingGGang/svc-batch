@@ -45,3 +45,9 @@
 - Core ICS import publishes `source="ics"`. Reconcile validation now accepts `manual`, `ai`, and `ics`, so ICS created/updated events follow the same projection and reminder path.
 - An ICS creation increments aggregate `schedules_created`; it does not increment either `schedules_created_ai` or `schedules_created_manual`. Added integration coverage that publishes ICS created then updated NATS events and checks projection title plus all three counters.
 - JDK 21/Gradle 8.12 `test spotlessCheck` passed. Docker is unavailable locally, so the Testcontainers integration test was compiled but not executed. No push.
+
+## 2026-12-17 일정별 리마인더 이력
+
+- `GET /internal/users/{userId}/reminders`의 선택적 `schedule_id`를 검증하고 사용자와 일정을 SQL에서 함께 제한한 뒤 시간과 발송 ID 내림차순으로 조회한다. 필터가 있으면 결과가 비어도 응답에 소문자 UUID를 돌려준다. 이 값은 notify가 구버전 응답을 감지하는 데 사용한다.
+- 기존 인덱스를 사용하며 별도 마이그레이션은 필요 없다. batch를 notify보다 먼저 배포한다.
+- Windows JDK 21, Gradle 8.12에서 `clean test bootJar spotlessCheck` 통과. 단위 테스트 29개 중 이력 컨트롤러 테스트가 10개다. Testcontainers 기반 MySQL 테스트는 컴파일만 확인했다.
