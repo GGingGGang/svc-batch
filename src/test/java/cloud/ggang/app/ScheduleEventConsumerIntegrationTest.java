@@ -39,6 +39,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.util.LinkedMultiValueMap;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
@@ -87,6 +88,7 @@ class ScheduleEventConsumerIntegrationTest {
         registry.add("spring.data.redis.url", () -> "redis://localhost:6379/2");
         registry.add("app.reminder-scan.initial-delay-ms", () -> "3600000");
         registry.add("app.reminder-scan.interval-ms", () -> "3600000");
+        registry.add("app.internal.token", () -> "test-only");
 
         String natsUrl = "nats://" + NATS.getHost() + ":" + NATS.getMappedPort(4222);
         registry.add("app.nats.url", () -> natsUrl);
@@ -123,6 +125,62 @@ class ScheduleEventConsumerIntegrationTest {
     @Autowired private ObjectMapper objectMapper;
     @Autowired private ScheduleReconcileService reconcileService;
     @Autowired private NatsStreamBootstrap natsStreamBootstrap;
+    @Autowired private ReminderHistoryController history;
+    @Autowired private ReminderScanJob scan;
+    @Autowired private ReminderValidityController validity;
+
+    @Test
+    void telegramSnapshotFlowsThroughUpcomingQueuedAttemptAndValidity() throws Exception {
+        await().atMost(Duration.ofSeconds(20)).until(natsStreamBootstrap::isStarted);
+        UUID schedule = UUID.randomUUID();
+        UUID user = UUID.randomUUID();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        Instant start = now.plus(Duration.ofHours(1));
+        Instant due = start.minus(Duration.ofMinutes(30));
+        String event = TelegramScheduleFixture.event(schedule, user, start, now);
+        send(NatsSubjects.SCHEDULE_UPDATED, event);
+        awaitReminderCount(schedule, 1);
+
+        byte[] id = reminderDispatchId(schedule);
+        String dispatch = UuidBytes.fromBytes(id).toString();
+        String auth = "Bearer test-only";
+        var params = new LinkedMultiValueMap<String, String>();
+        params.add("view", "upcoming");
+        params.add("schedule_id", schedule.toString());
+        var page = history.history(user.toString(), now, start, 10, params, auth);
+        assertThat(page.reminders()).singleElement().satisfies(row -> {
+            assertThat(row.dispatchId()).isEqualTo(dispatch);
+            assertThat(row.channel()).isEqualTo("telegram");
+            assertThat(row.scheduledAt()).isEqualTo(due);
+        });
+        assertThat(validity.validity(dispatch, 1, auth).valid()).isFalse();
+
+        // Make the test row eligible immediately without changing its canonical reminder instant.
+        // scanOnce stages the outbox only and never publishes to the delivery subject.
+        jdbcTemplate.update("UPDATE reminder_dispatch SET next_attempt_at=UTC_TIMESTAMP(3) WHERE id=?", id);
+        scan.scanOnce();
+        assertThat(history.history(user.toString(), now, start, 10, params, auth).reminders()).isEmpty();
+        String payload = jdbcTemplate.queryForObject("SELECT payload FROM reminder_attempt "
+                + "WHERE dispatch_id=? AND attempt=1 AND channel='telegram' AND status='queued'", String.class, id);
+        var expected = objectMapper.readTree("""
+                {"dispatch_id":"%s","attempt":1,"user_id":"%s","schedule_id":"%s","title":"Team meeting",
+                 "start_at":"%s","remind_at":"%s","minutes_before":30,"channel":"telegram",
+                 "timezone":"Asia/Seoul","all_day":false,"start_date":null,"end_date":null,"schedule_revision":2}
+                """.formatted(dispatch, user, schedule, start, due));
+        assertThat(objectMapper.readTree(payload)).isEqualTo(expected);
+        var snapshot = validity.validity(dispatch, 1, auth);
+        assertThat(snapshot.valid()).isTrue();
+        assertThat(snapshot.channel()).isEqualTo("telegram");
+        assertThat(snapshot.revision()).isEqualTo(2L);
+        assertThat(snapshot.remindAt()).isEqualTo(due);
+        assertThat(snapshot.scheduleId()).isEqualTo(schedule.toString());
+        assertThat(snapshot.userId()).isEqualTo(user.toString());
+        assertThat(validity.validity(dispatch, 2, auth).valid()).isFalse();
+
+        send(NatsSubjects.SCHEDULE_UPDATED, event.replace("confirmed", "cancelled").replace("\"revision\":2", "\"revision\":3"));
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                assertThat(validity.validity(dispatch, 1, auth).valid()).isFalse());
+    }
 
     @Test
     void pastReminderStartsSkippedWithoutDelivery() {

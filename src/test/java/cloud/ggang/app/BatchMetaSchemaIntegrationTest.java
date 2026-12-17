@@ -52,6 +52,23 @@ class BatchMetaSchemaIntegrationTest {
     @Autowired private DataSource dataSource;
 
     @Test
+    void telegramIsAppendedWithoutChangingChannelOrdinalsOrDefaults() throws Exception {
+        try (Connection conn = dataSource.getConnection();
+                Statement st = conn.createStatement();
+                ResultSet rs = st.executeQuery("SELECT table_name,column_type,column_default,is_nullable "
+                        + "FROM information_schema.columns WHERE table_schema='batch' AND column_name='channel' "
+                        + "AND table_name IN ('reminder_attempt','reminder_dispatch') ORDER BY table_name")) {
+            for (String table : new String[]{"reminder_attempt", "reminder_dispatch"}) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getString("table_name")).isEqualTo(table);
+                assertThat(rs.getString("column_type")).isEqualTo("enum('push','email','telegram')");
+                assertThat(rs.getString("column_default")).isEqualTo(table.equals("reminder_dispatch") ? "push" : null);
+                assertThat(rs.getString("is_nullable")).isEqualTo("NO");
+            }
+        }
+    }
+
+    @Test
     void flywayMigratesBatchSchemaAndSpringBatchMetaTablesExistUnderBatchMeta() throws Exception {
         try (Connection conn = dataSource.getConnection();
                 Statement st = conn.createStatement()) {

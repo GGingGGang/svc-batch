@@ -141,7 +141,7 @@ public class ScheduleReconcileService {
 
     private void validateReminder(ReminderPayload reminder,List<ReminderPayload> all) {
         if(reminder.minutesBefore()<0 || reminder.minutesBefore()>10080 || reminder.channel()==null
-                || !List.of("push","email").contains(reminder.channel())
+                || !List.of("push","email","telegram").contains(reminder.channel())
                 || all.stream().filter(r->r.minutesBefore()==reminder.minutesBefore() && reminder.channel().equals(r.channel())).count()>1)
             throw new IllegalArgumentException("invalid reminder configuration");
     }

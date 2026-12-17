@@ -45,6 +45,16 @@ notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`
   (header `x-original-subject` / `x-failure-reason` / `x-failure-ts`) 하고 서버 확인 후 ack. DLQ 발행 실패 시 원본을 ack하지 않아 30초 뒤 재전달받는다. 헤더 값은 개행/제어문자를 제거한다.
 - 실제 알림 발송은 비활성이다. 실클러스터의 core→NATS→batch 연결은 별도 확인이 필요하다.
 
+### Telegram 일정 이벤트
+
+Flyway `V7__telegram_reminder_channel.sql`은 `reminder_dispatch`와 `reminder_attempt`의 채널 ENUM 끝에
+`telegram`을 추가한다. 기존 `push`, `email`의 순서와 dispatch 기본값 `push`를 유지한다.
+새 consumer 기동 전에 두 테이블 모두 V7 적용을 확인한다. 기존 DLQ 이벤트는 이 변경으로 자동 재처리되지 않는다.
+
+core의 `channel=telegram` 스냅샷은 같은 채널로 예정 목록에 표시되며 스캔 시 해당 채널과
+`schedule_revision`을 시도 payload에 저장한다. 내부 유효성 응답에는 해당 채널과 현재 `revision`을 제공한다.
+실제 발송에는 notify의 별도 설정과 사용자 동의가 필요하다.
+
 ## 리마인더 스캔 잡
 
 - `ReminderScanJob` — `@Scheduled`(기본 60초 주기, `REMINDER_SCAN_INTERVAL_MS`) + ShedLock(`@SchedulerLock("batch:lock:reminder-scan")`, Redis DB2, `SchedulingConfig`) 로 replica 간 중복 실행을 막는다.
