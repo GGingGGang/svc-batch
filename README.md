@@ -21,7 +21,7 @@ notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`
 ### 예정 알림 조회
 
 `view=upcoming`은 notify가 지정한 `from ≤ 예정 시각 < to` 구간을 조회한다. 두 시각은 서로 달라야 한다.
-서버의 현재 시각으로 범위를 변경하지 않는다. `from`, `to`, `limit`, `schedule_id`, `view` 외의 키나
+서버의 현재 시각으로 범위를 변경하지 않는다. `from`, `to`, `limit`, `schedule_id`, `view`, `after_at`, `after_dispatch_id` 외의 키나
 빈 값, 중복 값, 지원하지 않는 `view` 값은 400이다. 일정 필터와 서비스 인증은 이력 조회와 같다.
 
 활성 계정의 미삭제 일정과 소유자 및 revision이 일치하는 최초 발송 전 `pending`만 조회한다.
@@ -32,6 +32,16 @@ notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`
 응답에는 `view` 값 `upcoming`, 소문자 `user_id`, 불리언 `has_more`, 기존 이력 필드를 담은 `reminders`가 있다.
 `schedule_id`는 필터를 지정했을 때에만 응답 최상위에도 포함한다. 행은 예정 시각과 발송 ID 오름차순이다.
 조회 조건을 모두 적용한 뒤 최대 `limit + 1`건을 읽어 `limit`건까지 반환하며 초과분이 있을 때만 `has_more`가 참이다.
+
+다음 페이지가 있으면 기존 기간과 일정 필터를 유지하고 직전 페이지 마지막 행의 `scheduled_at`과
+`dispatch_id`를 각각 `after_at`과 `after_dispatch_id`로 전달한다. 예를 들어 마지막 행이 정각이라면
+`after_at=2026-05-01T00:00:00Z&after_dispatch_id=f012abcd-4040-7a11-8d45-678901abcdef`를 추가한다.
+시각은 조회 구간 안에 있는 UTC ISO 8601 형식(`Z`로 끝나며 소수점 이하 최대 3자리)이어야 한다.
+두 키는 예정 조회에서만 한 쌍으로 허용한다. 일부 누락, 중복, 빈 값, 잘못된 시각 또는 UUID는 400이다.
+
+이어보기 응답에만 요청한 위치를 최상위 `after_at`과 소문자 `after_dispatch_id`로 돌려준다.
+요청 시점에 유효한 알림 중 해당 시각보다 늦거나 같은 시각에 발송 ID가 더 큰 행부터 조회한다.
+직전 행이 삭제되거나 발송돼도 이어갈 수 있다. 페이지 간 일정 변경으로 조회 결과는 달라질 수 있다.
 
 ## NATS Consumer
 

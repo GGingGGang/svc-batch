@@ -83,6 +83,62 @@ class ReminderScanJobIntegrationTest {
 
     @Test
     @Transactional
+    void upcomingContinuesAcrossTiesAfterLastDispatchIsDeleted() {
+        UUID user = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        UUID schedule = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        UUID inactive = UUID.randomUUID();
+        Instant from = Instant.parse("2026-05-01T00:00:00Z");
+        Instant to = from.plusSeconds(60);
+        for (UUID owner : new UUID[]{user, other}) {
+            jdbcTemplate.update("INSERT INTO account_lifecycle_guard(user_hash) VALUES (UNHEX(SHA2(?,256)))",
+                    UuidBytes.toBytes(owner));
+        }
+        for (int i = 100; i >= 1; i--) {
+            UUID id = UUID.randomUUID();
+            insertScheduleState(id, user, null);
+            insertHistory(i, id, user, from);
+        }
+        insertScheduleState(foreign, other, null);
+        insertScheduleState(inactive, user, null);
+        insertScheduleState(schedule, user, null);
+        insertHistory(101, foreign, other, from);
+        insertHistory(102, inactive, user, from);
+        insertHistory(103, schedule, user, from);
+        insertHistory(104, schedule, user, from);
+        insertHistory(0, schedule, user, to.minusMillis(1));
+        insertHistory(105, schedule, user, to);
+
+        var history = new ReminderHistoryController(jdbcTemplate);
+        ReflectionTestUtils.setField(history, "internalToken", "test-only");
+        var params = new LinkedMultiValueMap<String, String>();
+        params.add("view", "upcoming");
+        var first = history.history(user.toString(), from, to, 100, params, "Bearer test-only");
+        assertThat(first.hasMore()).isTrue();
+        assertThat(first.reminders()).hasSize(100);
+        var last = first.reminders().getLast();
+        assertThat(last.dispatchId()).isEqualTo(new UUID(0, 100).toString());
+        jdbcTemplate.update("DELETE FROM reminder_dispatch WHERE id=?", UuidBytes.toBytes(UUID.fromString(last.dispatchId())));
+        jdbcTemplate.update("UPDATE schedule_event_state SET is_deleted=1 WHERE schedule_id=?", UuidBytes.toBytes(inactive));
+        params.add("after_at", last.scheduledAt().toString());
+        params.add("after_dispatch_id", last.dispatchId());
+        var next = history.history(user.toString(), from, to, 2, params, "Bearer test-only");
+        assertThat(next.hasMore()).isTrue();
+        assertThat(next.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 103).toString(), new UUID(0, 104).toString());
+        params.set("after_dispatch_id", next.reminders().getLast().dispatchId());
+        var end = history.history(user.toString(), from, to, 1, params, "Bearer test-only");
+        assertThat(end.hasMore()).isFalse();
+        assertThat(end.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 0).toString());
+        params.set("after_dispatch_id", last.dispatchId());
+        params.set("schedule_id", foreign.toString());
+        assertThat(history.history(user.toString(), from, to, 1, params, "Bearer test-only").reminders()).isEmpty();
+    }
+
+    @Test
+    @Transactional
     void upcomingReturnsOnlyCurrentUnattemptedRemindersInHalfOpenWindow() {
         UUID user = UUID.randomUUID();
         UUID other = UUID.randomUUID();
@@ -131,6 +187,14 @@ class ReminderScanJobIntegrationTest {
         assertThat(scoped.hasMore()).isTrue();
         assertThat(scoped.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
                 .containsExactly(new UUID(0, 10).toString(), new UUID(0, 11).toString());
+        params.add("after_at", scoped.reminders().getLast().scheduledAt().toString());
+        params.add("after_dispatch_id", scoped.reminders().getLast().dispatchId());
+        var continued = history.history(user.toString(), from, to, 1, params, "Bearer test-only");
+        assertThat(continued.hasMore()).isFalse();
+        assertThat(continued.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 9).toString());
+        params.remove("after_at");
+        params.remove("after_dispatch_id");
         assertThat(statusOf(UuidBytes.toBytes(new UUID(0, 10)))).isEqualTo("pending");
         jdbcTemplate.update("UPDATE schedule_event_state SET is_deleted=1 WHERE schedule_id=?", UuidBytes.toBytes(schedule));
         assertThat(history.history(user.toString(), from, to, 2, params, "Bearer test-only").reminders()).isEmpty();

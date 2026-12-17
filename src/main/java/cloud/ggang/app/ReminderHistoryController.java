@@ -1,5 +1,6 @@
 package cloud.ggang.app;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.nio.charset.StandardCharsets;
@@ -7,7 +8,10 @@ import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -27,7 +31,8 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping("/internal/users")
 public class ReminderHistoryController {
 
-    private static final Set<String> UPCOMING_PARAMS = Set.of("view", "from", "to", "limit", "schedule_id");
+    private static final Set<String> UPCOMING_PARAMS = Set.of(
+            "view", "from", "to", "limit", "schedule_id", "after_at", "after_dispatch_id");
 
     private final JdbcTemplate jdbc;
 
@@ -47,6 +52,10 @@ public class ReminderHistoryController {
         requireToken(authorization);
         UUID owner = canonicalId(userId);
         boolean upcoming = params.containsKey("view");
+        boolean hasTime = params.containsKey("after_at");
+        if (hasTime != params.containsKey("after_dispatch_id") || (hasTime && !upcoming)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
         if (upcoming && (!"upcoming".equals(params.getFirst("view"))
                 || !UPCOMING_PARAMS.containsAll(params.keySet())
                 || params.values().stream().anyMatch(values -> values.size() != 1
@@ -65,7 +74,8 @@ public class ReminderHistoryController {
         UUID schedule = schedules == null ? null : canonicalId(schedules.getFirst());
         if (upcoming) {
             if (from.equals(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-            return upcoming(owner, schedule, from, to, limit);
+            Position after = hasTime ? position(params, from, to) : null;
+            return upcoming(owner, schedule, from, to, limit, after);
         }
         byte[] user = UuidBytes.toBytes(owner);
         Timestamp start = Timestamp.from(from);
@@ -88,16 +98,41 @@ public class ReminderHistoryController {
                                 rs.getString("status")), rs.getInt("attempt_count"),
                         rs.getTimestamp("remind_at").toInstant(), rs.getTimestamp("created_at").toInstant()),
                 args);
-        return new ReminderHistoryResponse(reminders, schedule, null, null, null);
+        return new ReminderHistoryResponse(reminders, schedule, null, null, null, null, null);
     }
 
-    private ReminderHistoryResponse upcoming(UUID owner, UUID schedule, Instant from, Instant to, int limit) {
-        byte[] user = UuidBytes.toBytes(owner);
-        Timestamp start = ceilingMillis(from);
-        Timestamp end = ceilingMillis(to);
-        Object[] args = schedule == null
-                ? new Object[]{user, start, end, limit + 1}
-                : new Object[]{user, UuidBytes.toBytes(schedule), start, end, limit + 1};
+    private record Position(Instant at, UUID dispatchId) {}
+
+    private static Position position(MultiValueMap<String, String> params, Instant from, Instant to) {
+        String value = params.getFirst("after_at");
+        if (!value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        Instant at;
+        try {
+            at = OffsetDateTime.parse(value).toInstant();
+        } catch (DateTimeParseException ex) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        if (at.isBefore(from) || !at.isBefore(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        return new Position(at, canonicalId(params.getFirst("after_dispatch_id")));
+    }
+
+    private ReminderHistoryResponse upcoming(UUID owner, UUID schedule, Instant from, Instant to, int limit, Position after) {
+        List<Object> args = new ArrayList<>();
+        args.add(UuidBytes.toBytes(owner));
+        if (schedule != null) args.add(UuidBytes.toBytes(schedule));
+        args.add(ceilingMillis(from));
+        args.add(ceilingMillis(to));
+        String continuation = "";
+        if (after != null) {
+            // Use the last sort key directly, even if that dispatch is no longer pending or no longer exists.
+            continuation = "AND (d.remind_at > ? OR (d.remind_at = ? AND d.id > ?)) ";
+            args.add(Timestamp.from(after.at()));
+            args.add(Timestamp.from(after.at()));
+            args.add(UuidBytes.toBytes(after.dispatchId()));
+        }
+        args.add(limit + 1);
         // Pending includes retries. Only show the original, unattempted dispatch for the active projection.
         // Legacy events have no revision on either side, hence MySQL null-safe equality.
         List<ReminderHistory> rows = jdbc.query("SELECT d.id,d.schedule_id,d.channel,d.remind_at,d.created_at "
@@ -108,15 +143,17 @@ public class ReminderHistoryController {
                         + "WHERE d.user_id=? " + (schedule == null ? "" : "AND d.schedule_id=? ")
                         + "AND d.status='pending' AND d.attempt_count=0 AND d.next_attempt_at IS NULL "
                         + "AND d.sent_at IS NULL AND d.last_error IS NULL "
-                        + "AND d.remind_at>=? AND d.remind_at<? ORDER BY d.remind_at ASC,d.id ASC LIMIT ?",
+                        + "AND d.remind_at>=? AND d.remind_at<? " + continuation
+                        + "ORDER BY d.remind_at ASC,d.id ASC LIMIT ?",
                 (rs, row) -> new ReminderHistory(
                         UuidBytes.fromBytes(rs.getBytes("id")).toString(),
                         UuidBytes.fromBytes(rs.getBytes("schedule_id")).toString(),
                         rs.getString("channel"), "pending", "pending", 0,
                         rs.getTimestamp("remind_at").toInstant(), rs.getTimestamp("created_at").toInstant()),
-                args);
+                args.toArray());
         boolean hasMore = rows.size() > limit;
-        return new ReminderHistoryResponse(hasMore ? rows.subList(0, limit) : rows, schedule, "upcoming", owner, hasMore);
+        return new ReminderHistoryResponse(hasMore ? rows.subList(0, limit) : rows, schedule, "upcoming", owner, hasMore,
+                after == null ? null : after.at(), after == null ? null : after.dispatchId());
     }
 
     // DATETIME(3) stores whole milliseconds. Round both ends upward to preserve [from, to).
@@ -166,5 +203,7 @@ public class ReminderHistoryController {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ReminderHistoryResponse(List<ReminderHistory> reminders,
             @JsonProperty("schedule_id") UUID scheduleId, String view,
-            @JsonProperty("user_id") UUID userId, @JsonProperty("has_more") Boolean hasMore) {}
+            @JsonProperty("user_id") UUID userId, @JsonProperty("has_more") Boolean hasMore,
+            @JsonFormat(shape = JsonFormat.Shape.STRING) @JsonProperty("after_at") Instant afterAt,
+            @JsonProperty("after_dispatch_id") UUID afterDispatchId) {}
 }

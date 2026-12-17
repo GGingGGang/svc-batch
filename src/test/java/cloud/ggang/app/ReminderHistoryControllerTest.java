@@ -35,6 +35,7 @@ class ReminderHistoryControllerTest {
     private static final String TOKEN = "01234567890123456789012345678901";
     private static final String USER = "25f9b7d0-f0ee-48f3-a839-a33547630e31";
     private static final String SCHEDULE = "A12ABCD0-F0EE-48F3-A839-A33547630E31";
+    private static final String DISPATCH = "F012ABCD-4040-7A11-8D45-678901ABCDEF";
     private static final Instant FROM = Instant.parse("2026-05-01T00:00:00Z");
     private static final Instant TO = FROM.plus(Duration.ofDays(30));
 
@@ -136,6 +137,55 @@ class ReminderHistoryControllerTest {
                 any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
                 eq(Timestamp.from(FROM.plusMillis(1))), eq(Timestamp.from(TO.plusMillis(1))), eq(101));
         verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void upcomingContinuationBindsBothKeysAfterScopeAndBeforeLimit() throws Exception {
+        Instant at = TO.minusMillis(1);
+        mvc.perform(authorized().param("view", "upcoming").param("schedule_id", SCHEDULE).param("limit", "2")
+                        .param("after_at", at.toString()).param("after_dispatch_id", DISPATCH))
+                .andExpect(status().isOk()).andExpect(content().json("""
+                        {"view":"upcoming","user_id":"25f9b7d0-f0ee-48f3-a839-a33547630e31",
+                         "schedule_id":"a12abcd0-f0ee-48f3-a839-a33547630e31","has_more":false,"reminders":[],
+                         "after_at":"2026-05-30T23:59:59.999Z","after_dispatch_id":"f012abcd-4040-7a11-8d45-678901abcdef"}
+                        """, JsonCompareMode.STRICT));
+        verify(jdbc).query(contains("AND d.remind_at>=? AND d.remind_at<? "
+                        + "AND (d.remind_at > ? OR (d.remind_at = ? AND d.id > ?)) "
+                        + "ORDER BY d.remind_at ASC,d.id ASC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(UuidBytes.toBytes(UUID.fromString(SCHEDULE))), eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)),
+                eq(Timestamp.from(at)), eq(Timestamp.from(at)), eq(UuidBytes.toBytes(UUID.fromString(DISPATCH))), eq(3));
+        verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void continuationRequiresAuthAndExactlyOnePairInUpcomingOnly() throws Exception {
+        mvc.perform(request(FROM, TO).param("view", "upcoming").param("after_at", FROM.toString())
+                .param("after_dispatch_id", DISPATCH)).andExpect(status().isUnauthorized());
+        for (String key : List.of("after_at", "after_dispatch_id")) {
+            String value = key.equals("after_at") ? FROM.toString() : DISPATCH;
+            mvc.perform(authorized().param(key, value)).andExpect(status().isBadRequest());
+            mvc.perform(authorized().param("view", "upcoming").param(key, value)).andExpect(status().isBadRequest());
+            mvc.perform(authorized().param("view", "upcoming").param("after_at", FROM.toString())
+                    .param("after_dispatch_id", DISPATCH).param(key, value)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(authorized().param("after_at", FROM.toString()).param("after_dispatch_id", DISPATCH))
+                .andExpect(status().isBadRequest());
+        for (String id : List.of("", "bad", "1-2-3-4-5", DISPATCH + " ")) {
+            mvc.perform(authorized().param("view", "upcoming").param("after_at", FROM.toString())
+                    .param("after_dispatch_id", id)).andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(jdbc);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "bad", "2026-04-30T23:59:59.999Z", "2026-05-31T00:00:00Z",
+            "2026-05-32T00:00:00Z", "2026-05-01T24:00:00Z", "2026-05-01T01:00:00+01:00",
+            "2026-05-01T00:00:00", "2026-05-01T00:00:00.000001Z"})
+    void continuationRejectsMalformedImpreciseAndOutOfWindowTimes(String at) throws Exception {
+        mvc.perform(authorized().param("view", "upcoming").param("after_at", at)
+                .param("after_dispatch_id", DISPATCH)).andExpect(status().isBadRequest());
+        verifyNoInteractions(jdbc);
     }
 
     @Test
