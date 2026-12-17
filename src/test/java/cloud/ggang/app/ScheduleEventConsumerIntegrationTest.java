@@ -135,10 +135,17 @@ class ScheduleEventConsumerIntegrationTest {
         reconcileService.upsert(new ScheduleEventPayload(scheduleId.toString(), userId.toString(),
                 "past meeting", startAt, null, false, "manual", "confirmed",
                 1L, reminders, occurredAt));
+        byte[] originalDispatchId = reminderDispatchId(scheduleId);
+        assertThat(jdbcTemplate.queryForObject("SELECT last_error FROM reminder_dispatch WHERE schedule_id = ?",
+                String.class, toBytes(scheduleId))).isNull();
+
         reconcileService.upsert(new ScheduleEventPayload(scheduleId.toString(), userId.toString(),
                 "past meeting", startAt, null, false, "manual", "confirmed",
                 2L, reminders, occurredAt.plusMillis(1)));
 
+        assertThat(reminderDispatchId(scheduleId)).isEqualTo(originalDispatchId);
+        assertThat(jdbcTemplate.queryForObject("SELECT schedule_revision FROM reminder_dispatch WHERE schedule_id = ?",
+                Long.class, toBytes(scheduleId))).isEqualTo(2L);
         assertThat(reminderStatus(scheduleId)).isEqualTo("skipped");
         assertThat(jdbcTemplate.queryForObject("SELECT sent_at FROM reminder_dispatch WHERE schedule_id = ?",
                 java.time.LocalDateTime.class, toBytes(scheduleId))).isNull();

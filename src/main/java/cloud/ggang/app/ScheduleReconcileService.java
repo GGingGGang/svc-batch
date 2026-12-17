@@ -111,7 +111,9 @@ public class ScheduleReconcileService {
                         + "WHERE schedule_id=? AND minutes_before=? AND channel=? FOR UPDATE",
                 (rs,n)->new Snapshot(rs.getBytes("id"),rs.getString("status"),rs.getTimestamp("remind_at").toInstant(),
                         rs.getObject("schedule_revision",Long.class),rs.getString("last_error")),scheduleId,reminder.minutesBefore(),reminder.channel());
+        // A reminder already past due at creation is skipped without a lifecycle error.
         boolean lifecycleSkipped=!previous.isEmpty() && "skipped".equals(previous.get(0).status())
+                && previous.get(0).lastError()!=null
                 && List.of("schedule_inactive","reminder_removed","schedule_deleted").contains(previous.get(0).lastError());
         boolean same=!previous.isEmpty() && previous.get(0).remindAt().equals(remindAt) && !lifecycleSkipped;
         byte[] id=same?previous.get(0).id():UuidBytes.toBytes(Uuid7Generator.generate());
