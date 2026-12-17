@@ -83,6 +83,60 @@ class ReminderScanJobIntegrationTest {
 
     @Test
     @Transactional
+    void telegramTimesGroupsExactInstantsOnlyForEligibleOwnerDispatches() {
+        UUID user = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        UUID first = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        UUID stale = UUID.randomUUID();
+        Instant from = Instant.parse("2026-05-01T00:00:00Z");
+        Instant to = from.plusSeconds(60);
+        for (UUID owner : new UUID[]{user, other}) {
+            jdbcTemplate.update("INSERT INTO account_lifecycle_guard(user_hash) VALUES (UNHEX(SHA2(?,256)))",
+                    UuidBytes.toBytes(owner));
+        }
+        insertScheduleState(first, user, 2L);
+        insertScheduleState(second, user, 2L);
+        insertScheduleState(foreign, other, 2L);
+        insertScheduleState(stale, user, 3L);
+        insertHistory(1, first, user, from.plusMillis(1));
+        insertHistory(2, first, user, from);
+        insertHistory(3, second, user, from);
+        insertHistory(4, first, user, to);
+        insertHistory(5, first, user, from.minusMillis(1));
+        insertHistory(6, foreign, other, from);
+        insertHistory(7, stale, user, from);
+        insertHistory(8, second, user, from);
+        insertHistory(9, second, user, from);
+        insertHistory(10, second, user, from);
+        insertHistory(11, second, user, from);
+        jdbcTemplate.update("UPDATE reminder_dispatch SET schedule_revision=2, channel=CASE minutes_before "
+                + "WHEN 8 THEN 'push' WHEN 9 THEN 'email' ELSE 'telegram' END");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET status='skipped' WHERE minutes_before=10");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET attempt_count=1, next_attempt_at=remind_at WHERE minutes_before=11");
+
+        var history = new ReminderHistoryController(jdbcTemplate);
+        ReflectionTestUtils.setField(history, "internalToken", "test-only");
+        var params = new LinkedMultiValueMap<String, String>();
+        params.add("from", from.toString());
+        params.add("to", to.toString());
+        assertThat(history.telegramTimes(user.toString(), params, "Bearer test-only").times()).containsExactly(
+                new ReminderHistoryController.TimeCount(from, 2),
+                new ReminderHistoryController.TimeCount(from.plusMillis(1), 1));
+        params.set("from", from.plusNanos(1).toString());
+        assertThat(history.telegramTimes(user.toString(), params, "Bearer test-only").times())
+                .containsExactly(new ReminderHistoryController.TimeCount(from.plusMillis(1), 1));
+        jdbcTemplate.update("UPDATE schedule_event_state SET is_deleted=1 WHERE schedule_id=?", UuidBytes.toBytes(first));
+        assertThat(history.telegramTimes(user.toString(), params, "Bearer test-only").times()).isEmpty();
+        params.set("from", from.toString());
+        jdbcTemplate.update("UPDATE account_lifecycle_guard SET is_deleted=1 WHERE user_hash=UNHEX(SHA2(?,256))",
+                UuidBytes.toBytes(user));
+        assertThat(history.telegramTimes(user.toString(), params, "Bearer test-only").times()).isEmpty();
+    }
+
+    @Test
+    @Transactional
     void upcomingContinuesAcrossTiesAfterLastDispatchIsDeleted() {
         UUID user = UUID.randomUUID();
         UUID other = UUID.randomUUID();

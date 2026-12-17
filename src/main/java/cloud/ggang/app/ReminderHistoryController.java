@@ -33,6 +33,8 @@ public class ReminderHistoryController {
 
     private static final Set<String> UPCOMING_PARAMS = Set.of(
             "view", "from", "to", "limit", "schedule_id", "after_at", "after_dispatch_id");
+    private static final int MAX_TIME_GROUPS = 5000;
+    private static final Duration MAX_WINDOW = Duration.ofDays(30);
 
     private final JdbcTemplate jdbc;
 
@@ -41,6 +43,49 @@ public class ReminderHistoryController {
 
     public ReminderHistoryController(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
+    }
+
+    @GetMapping("/{userId}/reminders/telegram-times")
+    public TelegramTimes telegramTimes(@PathVariable String userId,
+            @RequestParam MultiValueMap<String, String> params,
+            @RequestHeader(value = "Authorization", required = false) String authorization) {
+        requireToken(authorization);
+        UUID owner = canonicalId(userId);
+        if (!params.keySet().equals(Set.of("from", "to"))
+                || params.values().stream().anyMatch(values -> values.size() != 1)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        Instant from = utcInstant(params.getFirst("from"), 9);
+        Instant to = utcInstant(params.getFirst("to"), 9);
+        if (!from.isBefore(to) || Duration.between(from, to).compareTo(MAX_WINDOW) > 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        List<TimeCount> times = jdbc.query("SELECT d.remind_at,COUNT(*) AS reminder_count "
+                        + upcomingScope(false) + "AND d.channel='telegram' "
+                        + "GROUP BY d.remind_at ORDER BY d.remind_at ASC LIMIT ?",
+                (rs, row) -> new TimeCount(rs.getTimestamp("remind_at").toInstant(), rs.getLong("reminder_count")),
+                UuidBytes.toBytes(owner), ceilingMillis(from), ceilingMillis(to), MAX_TIME_GROUPS + 1);
+        if (times.size() > MAX_TIME_GROUPS) throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+        return new TelegramTimes("telegram_times", owner, from, to, times);
+    }
+
+    public record TelegramTimes(String view, @JsonProperty("user_id") UUID userId,
+            @JsonFormat(shape = JsonFormat.Shape.STRING) Instant from,
+            @JsonFormat(shape = JsonFormat.Shape.STRING) Instant to, List<TimeCount> times) {}
+
+    public record TimeCount(@JsonProperty("scheduled_at") @JsonFormat(shape = JsonFormat.Shape.STRING) Instant scheduledAt,
+            long count) {}
+
+    private static Instant utcInstant(String value, int fractionalDigits) {
+        String format = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1," + fractionalDigits + "})?Z";
+        if (value == null || !value.matches(format)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        try {
+            return OffsetDateTime.parse(value).toInstant();
+        } catch (DateTimeParseException ex) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
     }
 
     @GetMapping("/{userId}/reminders")
@@ -67,7 +112,7 @@ public class ReminderHistoryController {
         if (schedules != null && schedules.size() != 1) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
-        if (from == null || to == null || from.isAfter(to) || Duration.between(from, to).compareTo(Duration.ofDays(30)) > 0
+        if (from == null || to == null || from.isAfter(to) || Duration.between(from, to).compareTo(MAX_WINDOW) > 0
                 || limit < 1 || limit > 100) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
@@ -104,16 +149,7 @@ public class ReminderHistoryController {
     private record Position(Instant at, UUID dispatchId) {}
 
     private static Position position(MultiValueMap<String, String> params, Instant from, Instant to) {
-        String value = params.getFirst("after_at");
-        if (!value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z")) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-        }
-        Instant at;
-        try {
-            at = OffsetDateTime.parse(value).toInstant();
-        } catch (DateTimeParseException ex) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-        }
+        Instant at = utcInstant(params.getFirst("after_at"), 3);
         if (at.isBefore(from) || !at.isBefore(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         return new Position(at, canonicalId(params.getFirst("after_dispatch_id")));
     }
@@ -133,17 +169,8 @@ public class ReminderHistoryController {
             args.add(UuidBytes.toBytes(after.dispatchId()));
         }
         args.add(limit + 1);
-        // Pending includes retries. Only show the original, unattempted dispatch for the active projection.
-        // Legacy events have no revision on either side, hence MySQL null-safe equality.
         List<ReminderHistory> rows = jdbc.query("SELECT d.id,d.schedule_id,d.channel,d.remind_at,d.created_at "
-                        + "FROM reminder_dispatch d JOIN schedule_event_state s "
-                        + "ON s.schedule_id=d.schedule_id AND s.user_id=d.user_id "
-                        + "AND s.is_deleted=0 AND s.last_revision <=> d.schedule_revision "
-                        + "JOIN account_lifecycle_guard a ON a.user_hash=UNHEX(SHA2(d.user_id,256)) AND a.is_deleted=0 "
-                        + "WHERE d.user_id=? " + (schedule == null ? "" : "AND d.schedule_id=? ")
-                        + "AND d.status='pending' AND d.attempt_count=0 AND d.next_attempt_at IS NULL "
-                        + "AND d.sent_at IS NULL AND d.last_error IS NULL "
-                        + "AND d.remind_at>=? AND d.remind_at<? " + continuation
+                        + upcomingScope(schedule != null) + continuation
                         + "ORDER BY d.remind_at ASC,d.id ASC LIMIT ?",
                 (rs, row) -> new ReminderHistory(
                         UuidBytes.fromBytes(rs.getBytes("id")).toString(),
@@ -154,6 +181,18 @@ public class ReminderHistoryController {
         boolean hasMore = rows.size() > limit;
         return new ReminderHistoryResponse(hasMore ? rows.subList(0, limit) : rows, schedule, "upcoming", owner, hasMore,
                 after == null ? null : after.at(), after == null ? null : after.dispatchId());
+    }
+
+    // Only the first, unattempted dispatch for the active projection. Legacy revisions can both be NULL.
+    private static String upcomingScope(boolean scopedToSchedule) {
+        return "FROM reminder_dispatch d JOIN schedule_event_state s "
+                + "ON s.schedule_id=d.schedule_id AND s.user_id=d.user_id "
+                + "AND s.is_deleted=0 AND s.last_revision <=> d.schedule_revision "
+                + "JOIN account_lifecycle_guard a ON a.user_hash=UNHEX(SHA2(d.user_id,256)) AND a.is_deleted=0 "
+                + "WHERE d.user_id=? " + (scopedToSchedule ? "AND d.schedule_id=? " : "")
+                + "AND d.status='pending' AND d.attempt_count=0 AND d.next_attempt_at IS NULL "
+                + "AND d.sent_at IS NULL AND d.last_error IS NULL "
+                + "AND d.remind_at>=? AND d.remind_at<? ";
     }
 
     // DATETIME(3) stores whole milliseconds. Round both ends upward to preserve [from, to).

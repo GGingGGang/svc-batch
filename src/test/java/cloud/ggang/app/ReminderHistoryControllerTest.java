@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -36,6 +37,7 @@ class ReminderHistoryControllerTest {
     private static final String USER = "25f9b7d0-f0ee-48f3-a839-a33547630e31";
     private static final String SCHEDULE = "A12ABCD0-F0EE-48F3-A839-A33547630E31";
     private static final String DISPATCH = "F012ABCD-4040-7A11-8D45-678901ABCDEF";
+    private static final String TIMES = "/internal/users/{user}/reminders/telegram-times";
     private static final Instant FROM = Instant.parse("2026-05-01T00:00:00Z");
     private static final Instant TO = FROM.plus(Duration.ofDays(30));
 
@@ -56,6 +58,65 @@ class ReminderHistoryControllerTest {
 
     private MockHttpServletRequestBuilder authorized() {
         return request(FROM, TO).header("Authorization", "Bearer " + TOKEN);
+    }
+
+    private MockHttpServletRequestBuilder telegramTimes() {
+        return get(TIMES, USER.toUpperCase()).header("Authorization", "Bearer " + TOKEN)
+                .param("from", FROM.toString()).param("to", TO.toString());
+    }
+
+    @Test
+    void telegramTimesRequiresServiceAuthBeforeAnyRead() throws Exception {
+        mvc.perform(get(TIMES, USER)).andExpect(status().isUnauthorized());
+        mvc.perform(get(TIMES, USER).header("Authorization", "Bearer wrong")).andExpect(status().isUnauthorized());
+        mvc.perform(get(TIMES, "1-2-3-4-5").header("Authorization", "Bearer " + TOKEN)
+                .param("from", FROM.toString()).param("to", TO.toString())).andExpect(status().isBadRequest());
+        ReflectionTestUtils.setField(controller, "internalToken", "");
+        mvc.perform(telegramTimes()).andExpect(status().isServiceUnavailable());
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void telegramTimesAcceptsOnlyOnePairOfOrderedUtcBounds() throws Exception {
+        for (String key : List.of("from", "to")) {
+            mvc.perform(get(TIMES, USER).header("Authorization", "Bearer " + TOKEN).param(key, FROM.toString()))
+                    .andExpect(status().isBadRequest());
+            mvc.perform(telegramTimes().param(key, FROM.toString())).andExpect(status().isBadRequest());
+        }
+        for (String end : List.of("", " ", "invalid", "2026-05-02T00:00:00", "2026-05-02T01:00:00+01:00",
+                FROM.toString(), FROM.minusSeconds(1).toString(), TO.plusNanos(1).toString())) {
+            mvc.perform(get(TIMES, USER).header("Authorization", "Bearer " + TOKEN)
+                    .param("from", FROM.toString()).param("to", end)).andExpect(status().isBadRequest());
+        }
+        mvc.perform(telegramTimes().param("limit", "1")).andExpect(status().isBadRequest());
+        mvc.perform(telegramTimes().param("schedule_id", SCHEDULE)).andExpect(status().isBadRequest());
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void telegramTimesReturnsOnlyUtcCountsAndScopeFromOneQuery() throws Exception {
+        var times = List.of(new ReminderHistoryController.TimeCount(FROM.plusMillis(1), 6000L));
+        when(jdbc.query(contains("AND d.channel='telegram' GROUP BY d.remind_at ORDER BY d.remind_at ASC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)), eq(5001))).thenReturn(times);
+        mvc.perform(telegramTimes()).andExpect(status().isOk()).andExpect(content().json("""
+                {"view":"telegram_times","user_id":"25f9b7d0-f0ee-48f3-a839-a33547630e31",
+                 "from":"2026-05-01T00:00:00Z","to":"2026-05-31T00:00:00Z",
+                 "times":[{"scheduled_at":"2026-05-01T00:00:00.001Z","count":6000}]}
+                """, JsonCompareMode.STRICT));
+        verify(jdbc).query(contains("SELECT d.remind_at,COUNT(*) AS reminder_count FROM reminder_dispatch"),
+                any(RowMapper.class), any(Object[].class));
+        verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void telegramTimesRejectsOverflowWithoutReturningPartialData() throws Exception {
+        var rows = IntStream.range(0, 5001)
+                .mapToObj(i -> new ReminderHistoryController.TimeCount(FROM.plusMillis(i), 1)).toList();
+        when(jdbc.query(contains("GROUP BY d.remind_at"), any(RowMapper.class), any(Object[].class)))
+                .thenReturn(rows.subList(0, 5000)).thenReturn(rows);
+        mvc.perform(telegramTimes()).andExpect(status().isOk()).andExpect(jsonPath("$.times.length()").value(5000));
+        mvc.perform(telegramTimes()).andExpect(status().isUnprocessableEntity()).andExpect(content().string(""));
     }
 
     @Test
