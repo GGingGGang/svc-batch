@@ -24,6 +24,8 @@ repositories {
 // 프로퍼티 하나로 tomcat-embed-core/-el/-websocket 이 함께 맞춰짐(Spring Boot BOM 표준 override 방식).
 extra["tomcat.version"] = "10.1.60"
 extra["netty.version"] = "4.1.138.Final"
+// Boot 3.4.2의 기본 Testcontainers 1.20.4는 CI Docker가 거부하는 API 1.32를 사용한다.
+extra["testcontainers.version"] = "1.21.4"
 
 // Spring Boot 3.4.x 의 dependency-management 가 shedlock 을 관리하지 않으므로 명시 고정.
 // shedlock 7.x 부터는 Spring Framework 7(Boot 4) 대상이라 6.x 최신판 사용 (Spring 6.2.x 호환).
@@ -53,7 +55,7 @@ dependencies {
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.batch:spring-batch-test")
-    // testcontainers 버전은 spring-boot-dependencies 가 관리 (testcontainers-bom import) — 별도 버전 고정 불필요.
+    // 세 테스트 모듈은 위에서 지정한 Testcontainers BOM 버전을 함께 사용한다.
     // NATS 는 org.testcontainers 공식 모듈이 없어 GenericContainer + 공식 nats 이미지로 직접 기동(운영과 동일 2.14.2-alpine).
     testImplementation("org.testcontainers:junit-jupiter")
     testImplementation("org.testcontainers:testcontainers")
