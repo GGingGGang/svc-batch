@@ -1,7 +1,7 @@
 package cloud.ggang.app;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.nats.client.JetStream;
 import io.nats.client.Message;
 import io.nats.client.MessageHandler;

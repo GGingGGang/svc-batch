@@ -1,6 +1,7 @@
 package cloud.ggang.app;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.nats.client.JetStream;
@@ -40,7 +41,7 @@ public class ReminderScanJob {
     }
 
     ReminderScanJob(JdbcTemplate jdbc, MeterRegistry meters, PlatformTransactionManager manager) {
-        this(jdbc, meters, manager, null, new ObjectMapper().findAndRegisterModules());
+        this(jdbc, meters, manager, null, JsonMapper.builder().build());
     }
 
     public int scanOnce() {

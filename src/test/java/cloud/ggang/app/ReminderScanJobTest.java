@@ -10,14 +10,17 @@ import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
+import tools.jackson.databind.json.JsonMapper;
 
 class ReminderScanJobTest {
     @Test
@@ -26,7 +29,7 @@ class ReminderScanJobTest {
         byte[] id=UuidBytes.toBytes(Uuid7Generator.generate());
         byte[] schedule=UuidBytes.toBytes(Uuid7Generator.generate());
         byte[] user=UuidBytes.toBytes(Uuid7Generator.generate());
-        Instant now=Instant.now();
+        Instant now=Instant.now().truncatedTo(ChronoUnit.SECONDS).plusMillis(123);
         when(jdbc.query(anyString(),org.mockito.ArgumentMatchers.<RowMapper<byte[]>>any(),eq(ReminderScanJob.SCAN_LIMIT)))
                 .thenReturn(List.of(id));
         when(jdbc.queryForObject(anyString(),any(RowMapper.class),eq(id))).thenReturn(
@@ -37,8 +40,17 @@ class ReminderScanJobTest {
             ReminderScanJob job=new ReminderScanJob(jdbc,meters,mock(PlatformTransactionManager.class));
             assertThat(job.scanOnce()).isEqualTo(1);
             verify(jdbc).update(org.mockito.ArgumentMatchers.contains("status='dispatching'"),eq(1),eq(id));
+            var payload = ArgumentCaptor.forClass(String.class);
             verify(jdbc).update(org.mockito.ArgumentMatchers.contains("INSERT INTO reminder_attempt"),
-                    any(byte[].class),eq(1),any(byte[].class),any(byte[].class),eq("push"),anyString());
+                    any(byte[].class),eq(1),any(byte[].class),any(byte[].class),eq("push"),payload.capture());
+            var mapper = JsonMapper.builder().build();
+            var expected = mapper.readTree("""
+                    {"dispatch_id":"%s","attempt":1,"user_id":"%s","schedule_id":"%s","title":"title",
+                     "start_at":"%s","remind_at":"%s","minutes_before":10,"channel":"push",
+                     "timezone":"UTC","all_day":false,"start_date":null,"end_date":null,"schedule_revision":1}
+                    """.formatted(UuidBytes.fromBytes(id), UuidBytes.fromBytes(user), UuidBytes.fromBytes(schedule),
+                            now.plusSeconds(3600), now.minusSeconds(300)));
+            assertThat(mapper.readTree(payload.getValue())).isEqualTo(expected);
             assertThat(meters.find("reminders_sent_total").counter()).isNull();
         } finally { meters.close(); }
     }

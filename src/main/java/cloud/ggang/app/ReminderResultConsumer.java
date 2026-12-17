@@ -1,6 +1,6 @@
 package cloud.ggang.app;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import io.nats.client.Message;
 import io.nats.client.MessageHandler;
 import java.time.Instant;

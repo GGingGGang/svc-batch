@@ -14,16 +14,52 @@ import static org.mockito.Mockito.when;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.nats.client.Message;
 import io.nats.client.impl.Headers;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 class ScheduleEventConsumerTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "\"all_day\":null,"})
+    void legacyScheduleAcceptsAbsentOrNullAllDayAndUnknownFields(String allDay) {
+        Message message = mock(Message.class);
+        when(message.getSubject()).thenReturn(NatsSubjects.SCHEDULE_UPDATED);
+        when(message.getData()).thenReturn("""
+                {"schedule_id":"25f9b7d0-f0ee-48f3-a839-a33547630e31",
+                 "user_id":"a12abcd0-f0ee-48f3-a839-a33547630e31",
+                 "title":"Meeting","source":"manual","status":"confirmed",
+                 %s"start_at":"2026-05-01T00:00:00.123Z","end_at":null,
+                 "occurred_at":"2026-04-01T00:00:00Z","revision":null,
+                 "reminders":[{"minutes_before":5,"channel":"telegram","future_flag":true}],
+                 "future_field":{"extra":1}}
+                """.formatted(allDay).getBytes(StandardCharsets.UTF_8));
+        var reconcile = mock(ScheduleReconcileService.class);
+        var meters = new SimpleMeterRegistry();
+        try {
+            new ScheduleEventConsumer(JsonMapper.builder().build(), reconcile, mock(DlqPublisher.class), meters)
+                    .onMessage(message);
+        } finally {
+            meters.close();
+        }
+        var event = ArgumentCaptor.forClass(ScheduleEventPayload.class);
+        verify(reconcile).upsert(event.capture(), eq(false));
+        verify(message).ack();
+        assertThat(event.getValue().allDay()).isFalse();
+        assertThat(event.getValue().revision()).isNull();
+        assertThat(event.getValue().endAt()).isNull();
+        assertThat(event.getValue().timezone()).isEqualTo("UTC");
+        assertThat(event.getValue().startAt()).isEqualTo(Instant.parse("2026-05-01T00:00:00.123Z"));
+        assertThat(event.getValue().reminders()).containsExactly(new ReminderPayload(5, "telegram"));
+    }
 
     @Test
     void failureDiagnosticsDoNotExposePayloadOrExceptionMessage() {
@@ -47,14 +83,15 @@ class ScheduleEventConsumerTest {
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
         try {
             ScheduleEventConsumer consumer = new ScheduleEventConsumer(
-                    new ObjectMapper(), reconcile, dlq, meters);
+                    JsonMapper.builder().build(), reconcile, dlq, meters);
             consumer.onMessage(message);
             consumer.onMessage(message);
 
             ArgumentCaptor<String> reasons = ArgumentCaptor.forClass(String.class);
             verify(dlq, times(2)).publish(eq(message), reasons.capture(), eq("123e4567-e89b-12d3-a456-426614174000"));
-            assertThat(reasons.getAllValues()).allSatisfy(reason -> assertThat(reason)
-                    .doesNotContain(secret).containsAnyOf("Json", "IllegalStateException"));
+            assertThat(reasons.getAllValues()).allSatisfy(reason -> assertThat(reason).doesNotContain(secret));
+            assertThat(reasons.getAllValues().getFirst()).matches("deserialize: [A-Za-z]+Exception");
+            assertThat(reasons.getAllValues().getLast()).endsWith(": IllegalStateException");
             assertThat(logs.list).allSatisfy(event -> {
                 assertThat(event.getFormattedMessage()).doesNotContain(secret);
                 assertThat(event.getFormattedMessage()).contains("error_id=123e4567-e89b-12d3-a456-426614174000");
@@ -78,7 +115,7 @@ class ScheduleEventConsumerTest {
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
         try {
             ScheduleEventConsumer consumer = new ScheduleEventConsumer(
-                    new ObjectMapper(), mock(ScheduleReconcileService.class), dlq, meters);
+                    JsonMapper.builder().build(), mock(ScheduleReconcileService.class), dlq, meters);
             consumer.onMessage(message);
 
             verify(message, never()).ack();
@@ -105,7 +142,7 @@ class ScheduleEventConsumerTest {
         when(dlq.publish(any(), any(), any())).thenReturn(true);
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
         try {
-            new ScheduleEventConsumer(new ObjectMapper(), mock(ScheduleReconcileService.class), dlq, meters)
+            new ScheduleEventConsumer(JsonMapper.builder().build(), mock(ScheduleReconcileService.class), dlq, meters)
                     .onMessage(message);
             ArgumentCaptor<String> ids = ArgumentCaptor.forClass(String.class);
             verify(dlq).publish(eq(message), any(), ids.capture());

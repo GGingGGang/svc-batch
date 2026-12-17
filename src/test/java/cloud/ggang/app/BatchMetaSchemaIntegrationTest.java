@@ -13,7 +13,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.containers.MySQLContainer;
+import org.testcontainers.mysql.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
@@ -29,8 +29,8 @@ import org.testcontainers.utility.MountableFile;
 class BatchMetaSchemaIntegrationTest {
 
     @Container
-    static final MySQLContainer<?> MYSQL =
-            new MySQLContainer<>(DockerImageName.parse("mysql:8.0"))
+    static final MySQLContainer MYSQL =
+            new MySQLContainer(DockerImageName.parse("mysql:8.0"))
                     .withDatabaseName("batch")
                     .withUsername("app_batch")
                     .withPassword("app_batch_pw")
@@ -50,6 +50,45 @@ class BatchMetaSchemaIntegrationTest {
     }
 
     @Autowired private DataSource dataSource;
+
+    @Test
+    void bothJobInstanceSequenceNamesShareOneCounterAcrossRollingUpgrades() throws Exception {
+        try (Connection conn = dataSource.getConnection(); Statement statement = conn.createStatement()) {
+            conn.setAutoCommit(false);
+            try {
+                assertThat(statement.executeUpdate(
+                        "UPDATE batch_meta.BATCH_JOB_INSTANCE_SEQ SET ID=LAST_INSERT_ID(ID+1)")).isEqualTo(1);
+                try (ResultSet rs = statement.executeQuery(
+                        "SELECT ID, LAST_INSERT_ID() FROM batch_meta.BATCH_JOB_SEQ")) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getLong(1)).isEqualTo(rs.getLong(2));
+                }
+                assertThat(statement.executeUpdate(
+                        "UPDATE batch_meta.BATCH_JOB_SEQ SET ID=ID+1")).isEqualTo(1);
+                try (ResultSet rs = statement.executeQuery(
+                        "SELECT ID, LAST_INSERT_ID() FROM batch_meta.BATCH_JOB_INSTANCE_SEQ")) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getLong(1)).isEqualTo(rs.getLong(2) + 1);
+                }
+            } finally {
+                conn.rollback();
+            }
+        }
+    }
+
+    @Test
+    void everyPhysicalConnectionUsesUtcForTimestampColumns() throws Exception {
+        try (Connection first = dataSource.getConnection();
+                Connection second = dataSource.getConnection()) {
+            for (Connection conn : new Connection[] {first, second}) {
+                try (Statement st = conn.createStatement();
+                        ResultSet rs = st.executeQuery("SELECT @@session.time_zone")) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getString(1)).isEqualTo("+00:00");
+                }
+            }
+        }
+    }
 
     @Test
     void telegramIsAppendedWithoutChangingChannelOrdinalsOrDefaults() throws Exception {

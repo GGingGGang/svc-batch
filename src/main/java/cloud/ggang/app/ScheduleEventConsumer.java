@@ -1,6 +1,7 @@
 package cloud.ggang.app;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanKind;
@@ -113,7 +114,11 @@ public class ScheduleEventConsumer implements MessageHandler {
         String errorId = errorId(msg);
         T payload;
         try {
-            payload = objectMapper.readValue(msg.getData(), payloadType);
+            // Legacy schedule snapshots can omit all_day or provide null. Keep Jackson 2's primitive
+            // defaults on this event stream without changing validation on unrelated HTTP requests.
+            payload = objectMapper.readerFor(payloadType)
+                    .without(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
+                    .readValue(msg.getData());
         } catch (Exception ex) {
             log.warn("deserialize failed error_id={} subject={} error={}", errorId, msg.getSubject(), ex.getClass().getSimpleName());
             sendToDlq(msg, "deserialize: " + ex.getClass().getSimpleName(), errorId);

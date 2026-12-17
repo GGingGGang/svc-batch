@@ -116,7 +116,7 @@ class ReminderHistoryControllerTest {
         when(jdbc.query(contains("GROUP BY d.remind_at"), any(RowMapper.class), any(Object[].class)))
                 .thenReturn(rows.subList(0, 5000)).thenReturn(rows);
         mvc.perform(telegramTimes()).andExpect(status().isOk()).andExpect(jsonPath("$.times.length()").value(5000));
-        mvc.perform(telegramTimes()).andExpect(status().isUnprocessableEntity()).andExpect(content().string(""));
+        mvc.perform(telegramTimes()).andExpect(status().isUnprocessableContent()).andExpect(content().string(""));
     }
 
     @Test
@@ -331,7 +331,7 @@ class ReminderHistoryControllerTest {
     @Test
     void upcomingEchoesScopeAndTrimsLookahead() throws Exception {
         var row = new ReminderHistoryController.ReminderHistory(USER, SCHEDULE.toLowerCase(), "push", "pending",
-                "pending", 0, FROM, FROM);
+                "pending", 0, FROM.plusMillis(123), FROM);
         when(jdbc.query(contains("WHERE d.user_id=? AND d.schedule_id=? AND d.status='pending'"),
                 any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
                 eq(UuidBytes.toBytes(UUID.fromString(SCHEDULE))), eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)),
@@ -341,6 +341,8 @@ class ReminderHistoryControllerTest {
                 .andExpect(jsonPath("$.schedule_id").value(SCHEDULE.toLowerCase()))
                 .andExpect(jsonPath("$.reminders.length()").value(1))
                 .andExpect(jsonPath("$.reminders[0].dispatch_id").value(USER))
+                .andExpect(jsonPath("$.reminders[0].scheduled_at").value("2026-05-01T00:00:00.123Z"))
+                .andExpect(jsonPath("$.reminders[0].created_at").value("2026-05-01T00:00:00Z"))
                 .andExpect(jsonPath("$.reminders[0].status").value("pending"));
     }
 

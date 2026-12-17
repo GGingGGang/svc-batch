@@ -10,7 +10,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.Instant;
@@ -32,7 +32,7 @@ class ScheduleReconcileServiceTest {
         Instant start = Instant.parse("2099-10-30T01:00:00Z");
         String json = TelegramScheduleFixture.event(schedule, user, start, start.minusSeconds(3600))
                 .replace("telegram", channel);
-        var event = new ObjectMapper().findAndRegisterModules().readValue(json, ScheduleEventPayload.class);
+        var event = JsonMapper.builder().build().readValue(json, ScheduleEventPayload.class);
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         new ScheduleReconcileService(jdbc).upsert(event, false);
         ArgumentCaptor<Object[]> values = ArgumentCaptor.forClass(Object[].class);
@@ -47,7 +47,7 @@ class ScheduleReconcileServiceTest {
     void unsupportedChannelStillFailsValidation() throws Exception {
         String json = TelegramScheduleFixture.event(UUID.randomUUID(), UUID.randomUUID(), Instant.now(), Instant.now())
                 .replace("telegram", "sms");
-        var event = new ObjectMapper().findAndRegisterModules().readValue(json, ScheduleEventPayload.class);
+        var event = JsonMapper.builder().build().readValue(json, ScheduleEventPayload.class);
         var service = new ScheduleReconcileService(mock(JdbcTemplate.class));
         assertThatThrownBy(() -> service.upsert(event, false)).isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("invalid reminder configuration");

@@ -67,7 +67,7 @@ public class ReminderHistoryController {
                         + "GROUP BY d.remind_at ORDER BY d.remind_at ASC LIMIT ?",
                 (rs, row) -> new TimeCount(rs.getTimestamp("remind_at").toInstant(), rs.getLong("reminder_count")),
                 UuidBytes.toBytes(owner), ceilingMillis(from), ceilingMillis(to), MAX_TIME_GROUPS + 1);
-        if (times.size() > MAX_TIME_GROUPS) throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY);
+        if (times.size() > MAX_TIME_GROUPS) throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_CONTENT);
         return new TelegramTimes("telegram_times", owner, from, to, times);
     }
 

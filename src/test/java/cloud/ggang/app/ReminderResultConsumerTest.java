@@ -7,7 +7,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 import java.sql.ResultSet;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -36,7 +36,7 @@ class ReminderResultConsumerTest {
             return sql.contains("reminder_attempt")?List.of(mapper.mapRow(attempt,0)):List.of(mapper.mapRow(current,0));
         });
         UUID id=UUID.randomUUID();
-        MessageFactory.deliver(new ReminderResultConsumer(new ObjectMapper().findAndRegisterModules(),jdbc,manager),
+        MessageFactory.deliver(new ReminderResultConsumer(JsonMapper.builder().build(),jdbc,manager),
                 new ReminderDeliveryResult(id.toString(),1,"accepted",null,"receipt-1",Instant.now()));
         verify(jdbc).update(anyString(),org.mockito.ArgumentMatchers.eq("accepted"),any(),any(),any(byte[].class),org.mockito.ArgumentMatchers.eq(1));
         verify(jdbc).update(org.mockito.ArgumentMatchers.contains("reminders_sent"),
@@ -53,7 +53,7 @@ class ReminderResultConsumerTest {
             return List.of(mapper.mapRow(attempt,0));
         });
         UUID id=UUID.randomUUID();
-        MessageFactory.deliver(new ReminderResultConsumer(new ObjectMapper().findAndRegisterModules(),jdbc,manager),
+        MessageFactory.deliver(new ReminderResultConsumer(JsonMapper.builder().build(),jdbc,manager),
                 new ReminderDeliveryResult(id.toString(),1,"accepted",null,null,Instant.now()));
         verify(jdbc,never()).update(anyString(),any(Object[].class));
     }
@@ -67,7 +67,7 @@ class ReminderResultConsumerTest {
     private static final class MessageFactory {
         static void deliver(ReminderResultConsumer consumer,ReminderDeliveryResult result) throws Exception {
             io.nats.client.Message msg=mock(io.nats.client.Message.class);
-            when(msg.getData()).thenReturn(new ObjectMapper().findAndRegisterModules().writeValueAsBytes(result));
+            when(msg.getData()).thenReturn(JsonMapper.builder().build().writeValueAsBytes(result));
             consumer.onMessage(msg);
             verify(msg).ack();
         }

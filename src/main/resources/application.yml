@@ -9,10 +9,13 @@ spring:
     timeout-per-shutdown-phase: 15s
 
   datasource:
-    url: jdbc:mysql://${DB_HOST}:3306/${DB_NAME:batch}?sslMode=REQUIRED&serverTimezone=UTC&characterEncoding=utf8
+    url: jdbc:mysql://${DB_HOST}:${DB_PORT:3306}/${DB_NAME:batch}?sslMode=REQUIRED&serverTimezone=UTC&characterEncoding=utf8
     username: ${DB_USER}
     password: ${DB_PASSWORD}
     driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      # serverTimezone controls JDBC conversion. TIMESTAMP defaults use the MySQL session.
+      connection-init-sql: "SET SESSION time_zone = '+00:00'"
 
   flyway:
     locations: classpath:db/migration
