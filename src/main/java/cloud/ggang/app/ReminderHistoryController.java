@@ -33,6 +33,8 @@ public class ReminderHistoryController {
 
     private static final Set<String> UPCOMING_PARAMS = Set.of(
             "view", "from", "to", "limit", "schedule_id", "after_at", "after_dispatch_id");
+    private static final Set<String> RECENT_PARAMS = Set.of(
+            "view", "from", "to", "limit", "schedule_id", "before_at", "before_dispatch_id");
     private static final int MAX_TIME_GROUPS = 5000;
     private static final Duration MAX_WINDOW = Duration.ofDays(30);
 
@@ -96,13 +98,14 @@ public class ReminderHistoryController {
             @RequestHeader(value = "Authorization", required = false) String authorization) {
         requireToken(authorization);
         UUID owner = canonicalId(userId);
-        boolean upcoming = params.containsKey("view");
-        boolean hasTime = params.containsKey("after_at");
-        if (hasTime != params.containsKey("after_dispatch_id") || (hasTime && !upcoming)) {
+        boolean upcoming = "upcoming".equals(params.getFirst("view"));
+        boolean recent = "recent".equals(params.getFirst("view"));
+        if (!upcoming && !recent && (params.containsKey("view") || params.containsKey("before_at")
+                || params.containsKey("before_dispatch_id") || params.containsKey("after_at")
+                || params.containsKey("after_dispatch_id"))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
-        if (upcoming && (!"upcoming".equals(params.getFirst("view"))
-                || !UPCOMING_PARAMS.containsAll(params.keySet())
+        if ((upcoming || recent) && (!(recent ? RECENT_PARAMS : UPCOMING_PARAMS).containsAll(params.keySet())
                 || params.values().stream().anyMatch(values -> values.size() != 1
                         || values.getFirst() == null || values.getFirst().isBlank())
                 || (params.containsKey("limit") && !params.getFirst("limit").matches("[0-9]{1,3}")))) {
@@ -117,24 +120,24 @@ public class ReminderHistoryController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
         UUID schedule = schedules == null ? null : canonicalId(schedules.getFirst());
+        if ((upcoming || recent) && from.equals(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         if (upcoming) {
-            if (from.equals(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-            Position after = hasTime ? position(params, from, to) : null;
-            return upcoming(owner, schedule, from, to, limit, after);
+            return upcoming(owner, schedule, from, to, limit, position(params, from, to, "after"));
         }
-        byte[] user = UuidBytes.toBytes(owner);
-        Timestamp start = Timestamp.from(from);
-        Timestamp end = Timestamp.from(to);
-        Object[] args = schedule == null
-                ? new Object[]{user, start, end, limit}
-                : new Object[]{user, UuidBytes.toBytes(schedule), start, end, limit};
+        if (recent && (!utcInstant(params.getFirst("from"), 9).equals(from)
+                || !utcInstant(params.getFirst("to"), 9).equals(to))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        Position before = recent ? position(params, from, to, "before") : null;
+        Object[] args = queryArgs(owner, schedule, from, to, limit, before, recent);
         List<ReminderHistory> reminders = jdbc.query("SELECT d.id,d.schedule_id,d.channel,d.status,d.last_error,d.attempt_count,d.remind_at,d.created_at,"
                         + "(SELECT a.reason_code FROM reminder_attempt a WHERE a.dispatch_id=d.id "
                         + "AND a.user_id=d.user_id AND a.schedule_id=d.schedule_id "
                         + "ORDER BY a.attempt DESC LIMIT 1) AS attempt_reason "
                         + "FROM reminder_dispatch d WHERE d.user_id=? "
                         + (schedule == null ? "" : "AND d.schedule_id=? ")
-                        + "AND d.remind_at>=? AND d.remind_at<=? "
+                        + (recent ? "AND d.remind_at>=? AND d.remind_at<? " : "AND d.remind_at>=? AND d.remind_at<=? ")
+                        + (before == null ? "" : "AND (d.remind_at < ? OR (d.remind_at = ? AND d.id < ?)) ")
                         + "ORDER BY d.remind_at DESC,d.id DESC LIMIT ?",
                 (rs, row) -> new ReminderHistory(
                         UuidBytes.fromBytes(rs.getBytes("id")).toString(),
@@ -143,32 +146,43 @@ public class ReminderHistoryController {
                                 rs.getString("status")), rs.getInt("attempt_count"),
                         rs.getTimestamp("remind_at").toInstant(), rs.getTimestamp("created_at").toInstant()),
                 args);
-        return new ReminderHistoryResponse(reminders, schedule, null, null, null, null, null);
+        if (!recent) return new ReminderHistoryResponse(reminders, schedule, null, null, null, null, null, null, null);
+        boolean hasMore = reminders.size() > limit;
+        return new ReminderHistoryResponse(hasMore ? reminders.subList(0, limit) : reminders, schedule, "recent",
+                owner, hasMore, null, null, before == null ? null : before.at(), before == null ? null : before.dispatchId());
     }
 
     private record Position(Instant at, UUID dispatchId) {}
 
-    private static Position position(MultiValueMap<String, String> params, Instant from, Instant to) {
-        Instant at = utcInstant(params.getFirst("after_at"), 3);
+    private static Position position(MultiValueMap<String, String> params, Instant from, Instant to, String prefix) {
+        String time = params.getFirst(prefix + "_at");
+        String id = params.getFirst(prefix + "_dispatch_id");
+        if (time == null && id == null) return null;
+        if (time == null || id == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        Instant at = utcInstant(time, 3);
         if (at.isBefore(from) || !at.isBefore(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-        return new Position(at, canonicalId(params.getFirst("after_dispatch_id")));
+        return new Position(at, canonicalId(id));
     }
 
-    private ReminderHistoryResponse upcoming(UUID owner, UUID schedule, Instant from, Instant to, int limit, Position after) {
+    private static Object[] queryArgs(UUID owner, UUID schedule, Instant from, Instant to, int limit,
+            Position position, boolean paged) {
         List<Object> args = new ArrayList<>();
         args.add(UuidBytes.toBytes(owner));
         if (schedule != null) args.add(UuidBytes.toBytes(schedule));
-        args.add(ceilingMillis(from));
-        args.add(ceilingMillis(to));
-        String continuation = "";
-        if (after != null) {
-            // Use the last sort key directly, even if that dispatch is no longer pending or no longer exists.
-            continuation = "AND (d.remind_at > ? OR (d.remind_at = ? AND d.id > ?)) ";
-            args.add(Timestamp.from(after.at()));
-            args.add(Timestamp.from(after.at()));
-            args.add(UuidBytes.toBytes(after.dispatchId()));
+        args.add(paged ? ceilingMillis(from) : Timestamp.from(from));
+        args.add(paged ? ceilingMillis(to) : Timestamp.from(to));
+        if (position != null) {
+            // Bind the last sort key directly, even when the original dispatch no longer exists.
+            args.add(Timestamp.from(position.at()));
+            args.add(Timestamp.from(position.at()));
+            args.add(UuidBytes.toBytes(position.dispatchId()));
         }
-        args.add(limit + 1);
+        args.add(paged ? limit + 1 : limit);
+        return args.toArray();
+    }
+
+    private ReminderHistoryResponse upcoming(UUID owner, UUID schedule, Instant from, Instant to, int limit, Position after) {
+        String continuation = after == null ? "" : "AND (d.remind_at > ? OR (d.remind_at = ? AND d.id > ?)) ";
         List<ReminderHistory> rows = jdbc.query("SELECT d.id,d.schedule_id,d.channel,d.remind_at,d.created_at "
                         + upcomingScope(schedule != null) + continuation
                         + "ORDER BY d.remind_at ASC,d.id ASC LIMIT ?",
@@ -177,10 +191,10 @@ public class ReminderHistoryController {
                         UuidBytes.fromBytes(rs.getBytes("schedule_id")).toString(),
                         rs.getString("channel"), "pending", "pending", 0,
                         rs.getTimestamp("remind_at").toInstant(), rs.getTimestamp("created_at").toInstant()),
-                args.toArray());
+                queryArgs(owner, schedule, from, to, limit, after, true));
         boolean hasMore = rows.size() > limit;
         return new ReminderHistoryResponse(hasMore ? rows.subList(0, limit) : rows, schedule, "upcoming", owner, hasMore,
-                after == null ? null : after.at(), after == null ? null : after.dispatchId());
+                after == null ? null : after.at(), after == null ? null : after.dispatchId(), null, null);
     }
 
     // Only the first, unattempted dispatch for the active projection. Legacy revisions can both be NULL.
@@ -244,5 +258,7 @@ public class ReminderHistoryController {
             @JsonProperty("schedule_id") UUID scheduleId, String view,
             @JsonProperty("user_id") UUID userId, @JsonProperty("has_more") Boolean hasMore,
             @JsonFormat(shape = JsonFormat.Shape.STRING) @JsonProperty("after_at") Instant afterAt,
-            @JsonProperty("after_dispatch_id") UUID afterDispatchId) {}
+            @JsonProperty("after_dispatch_id") UUID afterDispatchId,
+            @JsonFormat(shape = JsonFormat.Shape.STRING) @JsonProperty("before_at") Instant beforeAt,
+            @JsonProperty("before_dispatch_id") UUID beforeDispatchId) {}
 }

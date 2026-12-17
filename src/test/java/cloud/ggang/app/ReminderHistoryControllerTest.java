@@ -151,6 +151,85 @@ class ReminderHistoryControllerTest {
     }
 
     @Test
+    void recentFirstPageUsesHistoryReasonsAndExclusiveEndWithLookahead() throws Exception {
+        mvc.perform(authorized().param("view", "recent"))
+                .andExpect(status().isOk()).andExpect(content().json("""
+                        {"view":"recent","user_id":"25f9b7d0-f0ee-48f3-a839-a33547630e31",
+                         "has_more":false,"reminders":[]}
+                        """, JsonCompareMode.STRICT));
+        verify(jdbc).query(contains("AS attempt_reason FROM reminder_dispatch d WHERE d.user_id=? "
+                        + "AND d.remind_at>=? AND d.remind_at<? ORDER BY d.remind_at DESC,d.id DESC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)), eq(101));
+        verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void recentContinuationIsStrictlyDescendingAndEchoesOnlyBeforePair() throws Exception {
+        Instant at = TO.minusMillis(1);
+        var row = new ReminderHistoryController.ReminderHistory(USER, SCHEDULE.toLowerCase(), "telegram", "failed",
+                "permanent_failure", 1, FROM, FROM);
+        when(jdbc.query(contains("WHERE d.user_id=? AND d.schedule_id=? AND d.remind_at>=? AND d.remind_at<? "
+                        + "AND (d.remind_at < ? OR (d.remind_at = ? AND d.id < ?)) "
+                        + "ORDER BY d.remind_at DESC,d.id DESC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(UuidBytes.toBytes(UUID.fromString(SCHEDULE))), eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)),
+                eq(Timestamp.from(at)), eq(Timestamp.from(at)), eq(UuidBytes.toBytes(UUID.fromString(DISPATCH))),
+                eq(2))).thenReturn(List.of(row, row));
+        mvc.perform(authorized().param("view", "recent").param("schedule_id", SCHEDULE).param("limit", "1")
+                        .param("before_at", at.toString()).param("before_dispatch_id", DISPATCH))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.view").value("recent"))
+                .andExpect(jsonPath("$.has_more").value(true))
+                .andExpect(jsonPath("$.schedule_id").value(SCHEDULE.toLowerCase()))
+                .andExpect(jsonPath("$.before_at").value(at.toString()))
+                .andExpect(jsonPath("$.before_dispatch_id").value(DISPATCH.toLowerCase()))
+                .andExpect(jsonPath("$.after_at").doesNotExist()).andExpect(jsonPath("$.after_dispatch_id").doesNotExist())
+                .andExpect(jsonPath("$.reminders.length()").value(1))
+                .andExpect(jsonPath("$.reminders[0].reason_code").value("permanent_failure"));
+    }
+
+    @Test
+    void recentRequiresAuthAndRejectsMixedOrAmbiguousQueries() throws Exception {
+        mvc.perform(request(FROM, TO).param("view", "recent")).andExpect(status().isUnauthorized());
+        for (String key : List.of("before_at", "before_dispatch_id")) {
+            String value = key.equals("before_at") ? FROM.toString() : DISPATCH;
+            mvc.perform(authorized().param(key, value)).andExpect(status().isBadRequest());
+            mvc.perform(authorized().param("view", "upcoming").param(key, value)).andExpect(status().isBadRequest());
+            mvc.perform(authorized().param("view", "recent").param(key, value)).andExpect(status().isBadRequest());
+            mvc.perform(authorized().param("view", "recent").param("before_at", FROM.toString())
+                    .param("before_dispatch_id", DISPATCH).param(key, value)).andExpect(status().isBadRequest());
+        }
+        for (String key : List.of("after_at", "after_dispatch_id", "user_id", "unknown", "view", "from", "to")) {
+            mvc.perform(authorized().param("view", "recent").param(key, FROM.toString())).andExpect(status().isBadRequest());
+        }
+        for (String limit : List.of("", "0", "101", " 2", "+5")) {
+            mvc.perform(authorized().param("view", "recent").param("limit", limit)).andExpect(status().isBadRequest());
+        }
+        for (String id : List.of("", "1-2-3-4-5", "invalid")) {
+            mvc.perform(authorized().param("view", "recent").param("before_at", FROM.toString())
+                    .param("before_dispatch_id", id)).andExpect(status().isBadRequest());
+            mvc.perform(authorized().param("view", "recent").param("schedule_id", id)).andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void recentRejectsInvalidWindowAndBeforeTime() throws Exception {
+        for (String time : List.of("", "bad", FROM.minusMillis(1).toString(), TO.toString(),
+                "2026-05-01T00:00:00.000001Z", "2026-05-01T01:00:00+01:00")) {
+            mvc.perform(authorized().param("view", "recent").param("before_at", time)
+                    .param("before_dispatch_id", DISPATCH)).andExpect(status().isBadRequest());
+        }
+        for (String end : List.of("", FROM.toString(), FROM.minusMillis(1).toString(), TO.plusNanos(1).toString(),
+                "2026-05-02T01:00:00+01:00")) {
+            mvc.perform(get("/internal/users/{user}/reminders", USER).header("Authorization", "Bearer " + TOKEN)
+                    .param("view", "recent").param("from", FROM.toString()).param("to", end))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
     void upcomingRequiresAuthAndRejectsInvalidModesAndWindows() throws Exception {
         mvc.perform(request(FROM, TO).param("view", "upcoming")).andExpect(status().isUnauthorized());
         for (String value : List.of("", " ", "UPCOMING", "history", "upcoming,upcoming")) {

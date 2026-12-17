@@ -265,6 +265,70 @@ class ReminderScanJobIntegrationTest {
     }
 
     @Test
+    @Transactional
+    void recentContinuesDescendingWithoutLookingUpDeletedBoundaryOrLeakingOtherScopes() {
+        UUID user = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        UUID schedule = UUID.randomUUID();
+        Instant from = Instant.parse("2026-05-01T00:00:00Z");
+        Instant to = from.plusSeconds(60);
+        Instant tied = to.minusMillis(1);
+        for (int i = 5; i <= 104; i++) insertHistory(i, UUID.randomUUID(), user, tied);
+        insertHistory(4, schedule, other, tied);
+        insertHistory(3, UUID.randomUUID(), user, tied);
+        insertHistory(2, schedule, user, tied);
+        insertHistory(1, schedule, user, tied);
+        insertHistory(105, schedule, user, from);
+        insertHistory(106, schedule, user, to);
+        insertHistory(107, schedule, user, from.minusMillis(1));
+        jdbcTemplate.update("UPDATE reminder_dispatch SET status='failed',last_error='private provider message' "
+                + "WHERE minutes_before=2");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET status='skipped',last_error='schedule_deleted' "
+                + "WHERE minutes_before=1");
+        var history = new ReminderHistoryController(jdbcTemplate);
+        ReflectionTestUtils.setField(history, "internalToken", "test-only");
+        var params = new LinkedMultiValueMap<String, String>();
+        params.add("view", "recent");
+        params.add("from", from.toString());
+        params.add("to", to.toString());
+        String auth = "Bearer test-only";
+        var first = history.history(user.toString(), from, to, 100, params, auth);
+        assertThat(first.hasMore()).isTrue();
+        assertThat(first.reminders()).hasSize(100);
+        for (int i = 0; i < 100; i++) {
+            assertThat(first.reminders().get(i).dispatchId()).isEqualTo(new UUID(0, 104 - i).toString());
+        }
+        var last = first.reminders().getLast();
+        jdbcTemplate.update("DELETE FROM reminder_dispatch WHERE id=?", UuidBytes.toBytes(UUID.fromString(last.dispatchId())));
+        params.add("before_at", last.scheduledAt().toString());
+        params.add("before_dispatch_id", last.dispatchId());
+        var next = history.history(user.toString(), from, to, 4, params, auth);
+        assertThat(next.hasMore()).isFalse();
+        assertThat(next.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 3).toString(), new UUID(0, 2).toString(),
+                        new UUID(0, 1).toString(), new UUID(0, 105).toString());
+
+        params.add("schedule_id", schedule.toString());
+        var scoped = history.history(user.toString(), from, to, 2, params, auth);
+        assertThat(scoped.hasMore()).isTrue();
+        assertThat(scoped.reminders()).extracting(ReminderHistoryController.ReminderHistory::reasonCode)
+                .containsExactly("permanent_failure", "schedule_deleted");
+        params.set("before_dispatch_id", scoped.reminders().getLast().dispatchId());
+        var end = history.history(user.toString(), from, to, 1, params, auth);
+        assertThat(end.hasMore()).isFalse();
+        assertThat(end.reminders()).extracting(ReminderHistoryController.ReminderHistory::scheduledAt).containsExactly(from);
+        params.set("before_at", from.toString());
+        params.set("before_dispatch_id", end.reminders().getLast().dispatchId());
+        assertThat(history.history(user.toString(), from, to, 1, params, auth).reminders()).isEmpty();
+        params.remove("before_at");
+        params.remove("before_dispatch_id");
+        params.remove("view");
+        var legacy = history.history(user.toString(), from, to, 100, params, auth);
+        assertThat(legacy.reminders().getFirst().scheduledAt()).isEqualTo(to);
+        assertThat(legacy.reminders().subList(1, 3)).isEqualTo(scoped.reminders());
+    }
+
+    @Test
     void historyFiltersBeforeLimitAndBreaksTimestampTiesByDispatchId() {
         UUID user = UUID.randomUUID();
         UUID schedule = UUID.randomUUID();

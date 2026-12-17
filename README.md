@@ -18,6 +18,30 @@ notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`
 - 사용자와 일정 ID는 하이픈 포함 UUID이며 대소문자를 구분하지 않는다. 비어 있거나 중복된 일정 ID, 축약 UUID는 400이다.
   서비스 인증 실패는 401, 서버 토큰 미설정은 503이다.
 
+### 최근 알림 기록 이어보기
+
+`view=recent`는 기존 이력과 같은 상태와 사유 코드를 반환한다. 조회 범위는 `from ≤ 예정 시각 < to`이며
+두 시각은 `Z`로 끝나는 UTC 형식이어야 한다. 기간은 0보다 길고 최대 30일이다.
+사용자와 선택한 `schedule_id`로 범위를 제한한 다음 예정 시각과 발송 ID 내림차순으로 정렬한다.
+
+```http
+GET /internal/users/25f9b7d0-f0ee-48f3-a839-a33547630e31/reminders?view=recent&from=2026-05-01T00:00:00Z&to=2026-05-02T00:00:00Z&limit=20
+```
+
+응답에는 `view` 값 `recent`, 소문자 `user_id`, `has_more`, `reminders`가 있다.
+일정 필터를 지정하면 최상위에 소문자 `schedule_id`도 포함한다. `limit`은 1~100이며 기본값은 100이다.
+최대 한 건을 더 조회해 다음 행이 있을 때만 `has_more`를 참으로 설정한다.
+
+`has_more`가 참이면 같은 기간과 필터로 마지막 행의 `scheduled_at`과 `dispatch_id`를 각각
+`before_at`과 `before_dispatch_id`로 보낸다. 예를 들어 위 요청에
+`&before_at=2026-05-01T10:00:00.123Z&before_dispatch_id=f012abcd-4040-7a11-8d45-678901abcdef`를 추가한다.
+이어보기 응답에만 두 요청 값을 최상위에 돌려준다. 이전 행이 삭제돼도 해당 시각보다 이르거나
+같은 시각에 발송 ID가 더 작은 기록부터 이어진다.
+
+`before_at`은 조회 구간 안의 UTC 시각으로 소수점 이하 최대 3자리까지 허용한다.
+이어보기 키 일부 누락, 빈 값, 중복, 알 수 없는 키나 `after_*` 혼용은 400이다.
+`before_*`는 `view=recent`에서만 사용한다.
+
 ### 예정 알림 조회
 
 `view=upcoming`은 notify가 지정한 `from ≤ 예정 시각 < to` 구간을 조회한다. 두 시각은 서로 달라야 한다.
