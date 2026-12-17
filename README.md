@@ -6,17 +6,32 @@ MSA 의 비동기 백본 — 일정 이벤트 consume / 리마인더 판정 / �
 Java 21 / Spring Boot / Gradle. k8s 매니페스트는 [k8s-gitops](https://github.com/GGingGGang/k8s-gitops) 레포의 `manifests/batch/` 소유 (본 레포는 코드 + Dockerfile + Jenkinsfile).
 NATS consumer(reconcile + stats 증분) + 리마인더 스캔 잡(ShedLock, dry run) + tombstone purge 잡(ShedLock) + OTel 최소까지 구현 완료 — testcontainers(공식 nats 이미지 / MySQL / Redis)로 중복·역순·삭제·스캔 락·purge 락 시나리오 검증.
 
-## 내부 리마인더 이력 조회
+## 내부 리마인더 조회
 
 notify는 서비스 Bearer 토큰으로 `GET /internal/users/{userId}/reminders`를 호출한다.
-`from`과 `to`는 양 끝을 포함하는 필수 시각이며 최대 간격은 30일이다. `limit`은 1~100이며 기본값은 100이다.
-해당 사용자의 이력을 예정 시각과 발송 ID 내림차순으로 조회한다.
+`from`과 `to`는 필수 시각이며 최대 간격은 30일이다. `limit`은 1~100이며 기본값은 100이다.
+`view`를 생략하면 양 끝을 포함한 이력을 예정 시각과 발송 ID 내림차순으로 조회한다.
 
 - `schedule_id` 생략 시 기존 `{"reminders":[...]}` 응답을 유지한다.
 - `schedule_id`를 지정하면 사용자와 일정이 모두 일치하는 행에만 정렬과 개수 제한을 적용한다.
   결과가 비어도 최상위에 소문자 `schedule_id`를 함께 반환한다. 타인 일정과 없는 일정 모두 빈 배열이다.
 - 사용자와 일정 ID는 하이픈 포함 UUID이며 대소문자를 구분하지 않는다. 비어 있거나 중복된 일정 ID, 축약 UUID는 400이다.
   서비스 인증 실패는 401, 서버 토큰 미설정은 503이다.
+
+### 예정 알림 조회
+
+`view=upcoming`은 notify가 지정한 `from ≤ 예정 시각 < to` 구간을 조회한다. 두 시각은 서로 달라야 한다.
+서버의 현재 시각으로 범위를 변경하지 않는다. `from`, `to`, `limit`, `schedule_id`, `view` 외의 키나
+빈 값, 중복 값, 지원하지 않는 `view` 값은 400이다. 일정 필터와 서비스 인증은 이력 조회와 같다.
+
+활성 계정의 미삭제 일정과 소유자 및 revision이 일치하는 최초 발송 전 `pending`만 조회한다.
+양쪽 모두 revision이 없는 기존 이벤트도 허용한다. 취소·미정·삭제·재시도·처리 중인 항목은 제외한다.
+가장 최근에 수신한 이벤트 기준이므로 새 이벤트 도착 전까지 변경 사항이 보이지 않을 수 있다.
+발송이나 상태 변경은 수행하지 않는다.
+
+응답에는 `view` 값 `upcoming`, 소문자 `user_id`, 불리언 `has_more`, 기존 이력 필드를 담은 `reminders`가 있다.
+`schedule_id`는 필터를 지정했을 때에만 응답 최상위에도 포함한다. 행은 예정 시각과 발송 ID 오름차순이다.
+조회 조건을 모두 적용한 뒤 최대 `limit + 1`건을 읽어 `limit`건까지 반환하며 초과분이 있을 때만 `has_more`가 참이다.
 
 ## NATS Consumer
 

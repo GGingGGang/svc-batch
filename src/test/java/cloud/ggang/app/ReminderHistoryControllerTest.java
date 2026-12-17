@@ -6,13 +6,17 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -82,6 +86,72 @@ class ReminderHistoryControllerTest {
                     .andExpect(status().isBadRequest());
         }
         verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void upcomingRequiresAuthAndRejectsInvalidModesAndWindows() throws Exception {
+        mvc.perform(request(FROM, TO).param("view", "upcoming")).andExpect(status().isUnauthorized());
+        for (String value : List.of("", " ", "UPCOMING", "history", "upcoming,upcoming")) {
+            mvc.perform(authorized().param("view", value)).andExpect(status().isBadRequest());
+        }
+        for (Instant end : List.of(FROM, FROM.minusSeconds(1), TO.plusNanos(1))) {
+            mvc.perform(request(FROM, end).param("view", "upcoming").header("Authorization", "Bearer " + TOKEN))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void upcomingRejectsAmbiguousFiltersAndInvalidLimits() throws Exception {
+        for (String key : List.of("view", "from", "to", "limit", "schedule_id")) {
+            mvc.perform(authorized().param("view", "upcoming").param("schedule_id", SCHEDULE).param("limit", "1")
+                    .param(key, switch (key) {
+                        case "view" -> "upcoming";
+                        case "from" -> FROM.toString();
+                        case "to" -> TO.toString();
+                        case "schedule_id" -> SCHEDULE;
+                        default -> "1";
+                    })).andExpect(status().isBadRequest());
+        }
+        for (String value : List.of("", " ", "0", "101", "+1", "1.5")) {
+            mvc.perform(authorized().param("view", "upcoming").param("limit", value))
+                    .andExpect(status().isBadRequest());
+        }
+        mvc.perform(authorized().param("view", "upcoming").param("schedule_id", "1-2-3-4-5"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(authorized().param("view", "upcoming").param("user_id", SCHEDULE))
+                .andExpect(status().isBadRequest());
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void upcomingUsesExclusiveEndAndLooksAheadByOneWithoutWriting() throws Exception {
+        mvc.perform(request(FROM.plusNanos(1), TO.plusNanos(1)).param("view", "upcoming")
+                        .header("Authorization", "Bearer " + TOKEN))
+                .andExpect(status().isOk()).andExpect(content().json("""
+                        {"view":"upcoming","user_id":"25f9b7d0-f0ee-48f3-a839-a33547630e31",
+                         "has_more":false,"reminders":[]}
+                        """, JsonCompareMode.STRICT));
+        verify(jdbc).query(contains("AND d.remind_at>=? AND d.remind_at<? ORDER BY d.remind_at ASC,d.id ASC LIMIT ?"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(Timestamp.from(FROM.plusMillis(1))), eq(Timestamp.from(TO.plusMillis(1))), eq(101));
+        verifyNoMoreInteractions(jdbc);
+    }
+
+    @Test
+    void upcomingEchoesScopeAndTrimsLookahead() throws Exception {
+        var row = new ReminderHistoryController.ReminderHistory(USER, SCHEDULE.toLowerCase(), "push", "pending",
+                "pending", 0, FROM, FROM);
+        when(jdbc.query(contains("WHERE d.user_id=? AND d.schedule_id=? AND d.status='pending'"),
+                any(RowMapper.class), eq(UuidBytes.toBytes(UUID.fromString(USER))),
+                eq(UuidBytes.toBytes(UUID.fromString(SCHEDULE))), eq(Timestamp.from(FROM)), eq(Timestamp.from(TO)),
+                eq(2))).thenReturn(List.of(row, row));
+        mvc.perform(authorized().param("view", "upcoming").param("schedule_id", SCHEDULE).param("limit", "1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.has_more").value(true))
+                .andExpect(jsonPath("$.schedule_id").value(SCHEDULE.toLowerCase()))
+                .andExpect(jsonPath("$.reminders.length()").value(1))
+                .andExpect(jsonPath("$.reminders[0].dispatch_id").value(USER))
+                .andExpect(jsonPath("$.reminders[0].status").value("pending"));
     }
 
     @Test

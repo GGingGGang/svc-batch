@@ -22,6 +22,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.LinkedMultiValueMap;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
@@ -78,6 +79,71 @@ class ReminderScanJobIntegrationTest {
     void cleanState() {
         jdbcTemplate.update("DELETE FROM reminder_dispatch");
         jdbcTemplate.update("DELETE FROM daily_schedule_stats");
+    }
+
+    @Test
+    @Transactional
+    void upcomingReturnsOnlyCurrentUnattemptedRemindersInHalfOpenWindow() {
+        UUID user = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        UUID schedule = UUID.randomUUID();
+        UUID second = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        Instant from = Instant.parse("2026-05-01T00:00:00Z");
+        Instant to = from.plusSeconds(60);
+        for (UUID owner : new UUID[]{user, other}) {
+            jdbcTemplate.update("INSERT INTO account_lifecycle_guard(user_hash) VALUES (UNHEX(SHA2(?,256)))",
+                    UuidBytes.toBytes(owner));
+        }
+        insertScheduleState(schedule, user, 7L);
+        insertScheduleState(second, user, null);
+        insertScheduleState(foreign, other, 7L);
+        insertHistory(1, schedule, user, from.minusMillis(1));
+        insertHistory(2, schedule, user, to);
+        insertHistory(3, foreign, other, from);
+        insertHistory(4, second, user, from);
+        insertHistory(5, schedule, user, from);
+        insertHistory(6, schedule, user, from);
+        insertHistory(7, schedule, user, from);
+        insertHistory(8, schedule, user, from);
+        insertHistory(9, schedule, user, to.minusMillis(1));
+        insertHistory(11, schedule, user, from);
+        insertHistory(10, schedule, user, from);
+        insertHistory(12, UUID.randomUUID(), user, from);
+        insertHistory(13, foreign, user, from);
+        jdbcTemplate.update("UPDATE reminder_dispatch SET schedule_revision=7 WHERE minutes_before<>4");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET status='skipped', last_error='schedule_inactive' WHERE minutes_before=5");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET schedule_revision=6 WHERE minutes_before=6");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET attempt_count=1, next_attempt_at=remind_at WHERE minutes_before=7");
+        jdbcTemplate.update("UPDATE reminder_dispatch SET status='dispatching' WHERE minutes_before=8");
+
+        ReminderHistoryController history = new ReminderHistoryController(jdbcTemplate);
+        ReflectionTestUtils.setField(history, "internalToken", "test-only");
+        var params = new LinkedMultiValueMap<String, String>();
+        params.add("view", "upcoming");
+        var all = history.history(user.toString(), from, to, 4, params, "Bearer test-only");
+        assertThat(all.hasMore()).isFalse();
+        assertThat(all.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 4).toString(), new UUID(0, 10).toString(),
+                        new UUID(0, 11).toString(), new UUID(0, 9).toString());
+        params.add("schedule_id", schedule.toString());
+        var scoped = history.history(user.toString(), from, to, 2, params, "Bearer test-only");
+        assertThat(scoped.hasMore()).isTrue();
+        assertThat(scoped.reminders()).extracting(ReminderHistoryController.ReminderHistory::dispatchId)
+                .containsExactly(new UUID(0, 10).toString(), new UUID(0, 11).toString());
+        assertThat(statusOf(UuidBytes.toBytes(new UUID(0, 10)))).isEqualTo("pending");
+        jdbcTemplate.update("UPDATE schedule_event_state SET is_deleted=1 WHERE schedule_id=?", UuidBytes.toBytes(schedule));
+        assertThat(history.history(user.toString(), from, to, 2, params, "Bearer test-only").reminders()).isEmpty();
+        params.remove("schedule_id");
+        jdbcTemplate.update("UPDATE account_lifecycle_guard SET is_deleted=1 WHERE user_hash=UNHEX(SHA2(?,256))",
+                UuidBytes.toBytes(user));
+        assertThat(history.history(user.toString(), from, to, 2, params, "Bearer test-only").reminders()).isEmpty();
+    }
+
+    private void insertScheduleState(UUID schedule, UUID user, Long revision) {
+        jdbcTemplate.update("INSERT INTO schedule_event_state(schedule_id,user_id,last_event_at,last_revision) "
+                        + "VALUES (?,?,UTC_TIMESTAMP(3),?)",
+                UuidBytes.toBytes(schedule), UuidBytes.toBytes(user), revision);
     }
 
     @Test

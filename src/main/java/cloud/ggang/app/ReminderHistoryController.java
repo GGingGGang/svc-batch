@@ -7,7 +7,9 @@ import java.security.MessageDigest;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -25,6 +27,8 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping("/internal/users")
 public class ReminderHistoryController {
 
+    private static final Set<String> UPCOMING_PARAMS = Set.of("view", "from", "to", "limit", "schedule_id");
+
     private final JdbcTemplate jdbc;
 
     @Value("${app.internal.token:}")
@@ -41,7 +45,15 @@ public class ReminderHistoryController {
             @RequestParam MultiValueMap<String, String> params,
             @RequestHeader(value = "Authorization", required = false) String authorization) {
         requireToken(authorization);
-        byte[] user = UuidBytes.toBytes(canonicalId(userId));
+        UUID owner = canonicalId(userId);
+        boolean upcoming = params.containsKey("view");
+        if (upcoming && (!"upcoming".equals(params.getFirst("view"))
+                || !UPCOMING_PARAMS.containsAll(params.keySet())
+                || params.values().stream().anyMatch(values -> values.size() != 1
+                        || values.getFirst() == null || values.getFirst().isBlank())
+                || (params.containsKey("limit") && !params.getFirst("limit").matches("[0-9]{1,3}")))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
         List<String> schedules = params.get("schedule_id");
         if (schedules != null && schedules.size() != 1) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
@@ -50,9 +62,14 @@ public class ReminderHistoryController {
                 || limit < 1 || limit > 100) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         }
+        UUID schedule = schedules == null ? null : canonicalId(schedules.getFirst());
+        if (upcoming) {
+            if (from.equals(to)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+            return upcoming(owner, schedule, from, to, limit);
+        }
+        byte[] user = UuidBytes.toBytes(owner);
         Timestamp start = Timestamp.from(from);
         Timestamp end = Timestamp.from(to);
-        UUID schedule = schedules == null ? null : canonicalId(schedules.getFirst());
         Object[] args = schedule == null
                 ? new Object[]{user, start, end, limit}
                 : new Object[]{user, UuidBytes.toBytes(schedule), start, end, limit};
@@ -71,7 +88,41 @@ public class ReminderHistoryController {
                                 rs.getString("status")), rs.getInt("attempt_count"),
                         rs.getTimestamp("remind_at").toInstant(), rs.getTimestamp("created_at").toInstant()),
                 args);
-        return new ReminderHistoryResponse(reminders, schedule);
+        return new ReminderHistoryResponse(reminders, schedule, null, null, null);
+    }
+
+    private ReminderHistoryResponse upcoming(UUID owner, UUID schedule, Instant from, Instant to, int limit) {
+        byte[] user = UuidBytes.toBytes(owner);
+        Timestamp start = ceilingMillis(from);
+        Timestamp end = ceilingMillis(to);
+        Object[] args = schedule == null
+                ? new Object[]{user, start, end, limit + 1}
+                : new Object[]{user, UuidBytes.toBytes(schedule), start, end, limit + 1};
+        // Pending includes retries. Only show the original, unattempted dispatch for the active projection.
+        // Legacy events have no revision on either side, hence MySQL null-safe equality.
+        List<ReminderHistory> rows = jdbc.query("SELECT d.id,d.schedule_id,d.channel,d.remind_at,d.created_at "
+                        + "FROM reminder_dispatch d JOIN schedule_event_state s "
+                        + "ON s.schedule_id=d.schedule_id AND s.user_id=d.user_id "
+                        + "AND s.is_deleted=0 AND s.last_revision <=> d.schedule_revision "
+                        + "JOIN account_lifecycle_guard a ON a.user_hash=UNHEX(SHA2(d.user_id,256)) AND a.is_deleted=0 "
+                        + "WHERE d.user_id=? " + (schedule == null ? "" : "AND d.schedule_id=? ")
+                        + "AND d.status='pending' AND d.attempt_count=0 AND d.next_attempt_at IS NULL "
+                        + "AND d.sent_at IS NULL AND d.last_error IS NULL "
+                        + "AND d.remind_at>=? AND d.remind_at<? ORDER BY d.remind_at ASC,d.id ASC LIMIT ?",
+                (rs, row) -> new ReminderHistory(
+                        UuidBytes.fromBytes(rs.getBytes("id")).toString(),
+                        UuidBytes.fromBytes(rs.getBytes("schedule_id")).toString(),
+                        rs.getString("channel"), "pending", "pending", 0,
+                        rs.getTimestamp("remind_at").toInstant(), rs.getTimestamp("created_at").toInstant()),
+                args);
+        boolean hasMore = rows.size() > limit;
+        return new ReminderHistoryResponse(hasMore ? rows.subList(0, limit) : rows, schedule, "upcoming", owner, hasMore);
+    }
+
+    // DATETIME(3) stores whole milliseconds. Round both ends upward to preserve [from, to).
+    private static Timestamp ceilingMillis(Instant instant) {
+        Instant floor = instant.truncatedTo(ChronoUnit.MILLIS);
+        return Timestamp.from(floor.equals(instant) ? floor : floor.plusMillis(1));
     }
 
     private static UUID canonicalId(String value) {
@@ -112,6 +163,8 @@ public class ReminderHistoryController {
             @JsonProperty("scheduled_at") Instant scheduledAt,
             @JsonProperty("created_at") Instant createdAt) {}
 
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record ReminderHistoryResponse(List<ReminderHistory> reminders,
-            @JsonInclude(JsonInclude.Include.NON_NULL) @JsonProperty("schedule_id") UUID scheduleId) {}
+            @JsonProperty("schedule_id") UUID scheduleId, String view,
+            @JsonProperty("user_id") UUID userId, @JsonProperty("has_more") Boolean hasMore) {}
 }
